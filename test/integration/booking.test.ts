@@ -692,3 +692,43 @@ test.skipIf(!databaseUrl)('operators can draft an event with a cap and only appr
   const catalog = await body(await call('/api/v1/catalog/events'))
   expect(catalog.events.map((item: Json) => item.id)).toContain(id)
 })
+
+test.skipIf(!databaseUrl)('exactly one buyer can hold the last event spot and expiry makes it available again', async () => {
+  const [event] = await db<{ id: string }[]>`
+    INSERT INTO event_session (operator_id, title, description, location, time_zone, starts_at, ends_at,
+      capacity, price_minor, publication_state)
+    SELECT id, 'One-spot event', 'Last spot test', 'Victoria Island', 'Africa/Lagos',
+      now() + interval '2 days', now() + interval '2 days 2 hours', 1, 100000, 'published'
+    FROM operator WHERE display_name = 'Lagos Terrace Collection' RETURNING id
+  `
+  const path = `/api/v1/haven/sandbox/events/${event!.id}/orders`
+  const orderInput = () => ({
+    buyerRef: randomBytes(32).toString('base64url'), idempotencyKey: crypto.randomUUID(),
+    proof: proof(), amountMinor: 100000,
+  })
+  const first = orderInput()
+  const second = orderInput()
+  expect((await postJson(path, first, { 'content-type': 'application/json' })).status).toBe(401)
+  expect((await postJson(path, { ...first, amountMinor: 1 })).status).toBe(409)
+  const [left, right] = await Promise.all([postJson(path, first), postJson(path, second)])
+  expect([left.status, right.status].sort()).toEqual([201, 409])
+  const winner = left.status === 201 ? first : second
+  const loser = left.status === 409 ? first : second
+  const held = (await body(left.status === 201 ? left : right)).order
+  expect((await body(left.status === 409 ? left : right)).error.code).toBe('SOLD_OUT')
+  const orderPath = '/api/v1/haven/sandbox/event-orders/' + held.id
+  expect((await call(orderPath, { headers: service({ 'x-event-order-proof': loser.proof }) })).status).toBe(404)
+  expect((await call(orderPath, { headers: service({ 'x-event-order-proof': winner.proof }) })).status).toBe(200)
+  expect((await body(await postJson(path, winner))).order.id).toBe(held.id)
+  expect((await postJson(path, { ...winner, proof: loser.proof })).status).toBe(409)
+
+  await db`UPDATE event_ticket_order SET hold_expires_at = now() - interval '1 minute' WHERE id = ${held.id}::uuid`
+  expect((await body(await postJson(path, winner))).order.state).toBe('expired')
+  const next = await postJson(path, loser)
+  expect(next.status).toBe(201)
+  const nextId = (await body(next)).order.id
+  await db`UPDATE event_ticket_order SET state = 'issued', hold_expires_at = now() - interval '1 minute'
+    WHERE id = ${nextId}::uuid`
+  const full = await postJson(path, orderInput())
+  expect((await body(full)).error.code).toBe('SOLD_OUT')
+})

@@ -13,7 +13,7 @@ import type { ResourceKind } from './contracts'
 
 type JsonRecord = Record<string, unknown>
 
-async function readJson(request: Request): Promise<JsonRecord> {
+export async function readJson(request: Request): Promise<JsonRecord> {
   let value: unknown
   try {
     value = await request.json()
@@ -25,9 +25,9 @@ async function readJson(request: Request): Promise<JsonRecord> {
   return value as JsonRecord
 }
 
-function stringField(body: JsonRecord, name: string, options?: { max?: number; optional?: false }): string
-function stringField(body: JsonRecord, name: string, options: { max?: number; optional: true }): string | undefined
-function stringField(body: JsonRecord, name: string, options: { max?: number; optional?: boolean } = {}) {
+export function stringField(body: JsonRecord, name: string, options?: { max?: number; optional?: false }): string
+export function stringField(body: JsonRecord, name: string, options: { max?: number; optional: true }): string | undefined
+export function stringField(body: JsonRecord, name: string, options: { max?: number; optional?: boolean } = {}) {
   const value = body[name]
   if (value === undefined || value === null) {
     if (options.optional) return undefined
@@ -51,7 +51,7 @@ function serviceAuthorized(request: Request, config: Config) {
   return timingSafeEqual(actual, expected)
 }
 
-function requireService(request: Request, config: Config) {
+export function requireService(request: Request, config: Config) {
   if (!serviceAuthorized(request, config))
     throw new ApiError(401, 'SERVICE_UNAUTHORIZED', 'A trusted Haven service credential is required.')
 }
