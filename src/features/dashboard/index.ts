@@ -2,6 +2,7 @@ import type { SQL } from 'bun'
 import { Elysia } from 'elysia'
 import type { Config } from '../../config'
 import { ApiError } from '../../errors'
+import { geoapifyLocationSearch, submittedPoint, type PlacePoint } from '../location/places'
 import { addDays, isDate, localDateInZone, localTimeLabel, localTimeToUtc, nightsBetween } from '../../domain/time'
 import {
   badge, escape, field, formatDate, formatDateTime, money, page, textarea, type PageOptions,
@@ -166,9 +167,24 @@ function errorPanel(message: string, backHref = '/') {
     <p role="alert">${escape(message)}</p><p><a class="button secondary" href="${escape(backHref)}">Go back</a></p></section>`
 }
 
-function listingForm(row: ListingRow, session: Session, options: { error?: string; notice?: string } = {}) {
+type ListingLookup = { query: string; results: PlacePoint[]; selected?: PlacePoint | undefined; notice?: string | undefined }
+
+function listingForm(row: ListingRow, session: Session, options: {
+  error?: string
+  notice?: string
+  lookup?: ListingLookup
+  draft?: Record<string, string>
+} = {}) {
   const publish = can(session, 'listing.publish')
-  const precision = row.discovery_precision ?? (row.kind === 'stay' ? 'approximate' : 'exact')
+  const draft = options.draft
+  const savedPrecision = row.discovery_precision ?? (row.kind === 'stay' ? 'approximate' : 'exact')
+  const precision = draft?.discoveryPrecision === 'approximate' || draft?.discoveryPrecision === 'exact'
+    ? draft.discoveryPrecision : savedPrecision
+  const selected = options.lookup?.selected
+  const draftLabel = draft?.discoveryLabel ?? row.discovery_label ?? ''
+  const publicLabel = selected
+    ? precision === 'approximate' ? draftLabel || row.public_location : selected.label
+    : draftLabel
   return `<section class="page-heading">
     <div><p class="eyebrow">${escape(row.property_name)} · ${escape(row.city)}</p>
       <h1>${escape(row.title)}</h1><p class="muted">${row.kind === 'venue' ? 'Bookable venue' : 'Bookable stay'} · ${escape(row.time_zone)}</p></div>
@@ -178,19 +194,20 @@ function listingForm(row: ListingRow, session: Session, options: { error?: strin
   ${options.notice ? `<div class="alert alert-success" role="status">${escape(options.notice)}</div>` : ''}
   <div class="two-column">
     <section class="panel">
-      <h2>Listing details</h2>
-      <form method="post" action="/listings/${escape(row.id)}" class="stack">
+      <h2 id="listing-details">Listing details</h2>
+      <form method="post" action="/listings/${escape(row.id)}" class="stack" aria-labelledby="listing-details">
         <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
-        ${field({ name: 'title', label: 'Title', value: row.title, required: true, max: 120 })}
-        ${textarea({ name: 'description', label: 'Description', value: row.description, rows: 6, required: true })}
-        ${field({ name: 'capacity', label: 'Capacity', value: String(row.capacity), type: 'number', min: 1, max: 10000, required: true })}
-        ${field({ name: 'price', label: `Price per ${row.basis} (NGN)`, value: (row.price_minor / 100).toFixed(2), type: 'number', min: 1, step: 0.01, required: true })}
-        ${field({ name: 'photo', label: 'Photo path', value: row.photo_urls[0] ?? '', help: 'Use a local /media path or an owner-approved HTTPS image.' })}
-        ${textarea({ name: 'accessibility', label: 'Accessibility details', value: row.accessibility, rows: 3 })}
-        ${field({ name: 'discoveryLabel', label: 'Public discovery label', value: row.discovery_label ?? '', max: 300, help: 'Public area or landmark shown in Haven discovery. Leave all discovery point fields blank to hide coordinates.' })}
+        ${field({ name: 'title', label: 'Title', value: draft?.title ?? row.title, required: true, max: 120 })}
+        ${textarea({ name: 'description', label: 'Description', value: draft?.description ?? row.description, rows: 6, required: true })}
+        ${field({ name: 'capacity', label: 'Capacity', value: draft?.capacity ?? String(row.capacity), type: 'number', min: 1, max: 10000, required: true })}
+        ${field({ name: 'price', label: `Price per ${row.basis} (NGN)`, value: draft?.price ?? (row.price_minor / 100).toFixed(2), type: 'number', min: 1, step: 0.01, required: true })}
+        ${field({ name: 'photo', label: 'Photo path', value: draft?.photo ?? row.photo_urls[0] ?? '', help: 'Use a local /media path or an owner-approved HTTPS image.' })}
+        ${textarea({ name: 'accessibility', label: 'Accessibility details', value: draft?.accessibility ?? row.accessibility, rows: 3 })}
+        ${options.lookup ? locationLookup(options.lookup) : ''}
+        ${field({ name: 'discoveryLabel', label: 'Public discovery label', value: publicLabel, max: 300, help: 'For private stays use a neighbourhood or landmark. Leave the label and both coordinates blank to remove the point.' })}
         <div class="field-row">
-          ${field({ name: 'discoveryLatitude', label: 'Discovery latitude', value: row.discovery_latitude !== null ? String(row.discovery_latitude) : '' })}
-          ${field({ name: 'discoveryLongitude', label: 'Discovery longitude', value: row.discovery_longitude !== null ? String(row.discovery_longitude) : '' })}
+          ${field({ name: 'discoveryLatitude', label: 'Discovery latitude', value: selected ? String(selected.latitude) : draft?.discoveryLatitude ?? String(row.discovery_latitude ?? '') })}
+          ${field({ name: 'discoveryLongitude', label: 'Discovery longitude', value: selected ? String(selected.longitude) : draft?.discoveryLongitude ?? String(row.discovery_longitude ?? '') })}
         </div>
         <div class="field">
           <label for="field-discoveryPrecision">Coordinate precision</label>
@@ -218,7 +235,7 @@ function listingForm(row: ListingRow, session: Session, options: { error?: strin
       <dl class="detail-list">
         <div><dt>Capacity</dt><dd>${row.capacity} guests</dd></div>
         <div><dt>Public location</dt><dd>${escape(row.public_location)}</dd></div>
-        ${row.discovery_label && row.discovery_latitude !== null && row.discovery_longitude !== null ? `<div><dt>Discovery point</dt><dd>${escape(row.discovery_label)} (${escape(precision)})</dd></div>` : ''}
+        ${row.discovery_label && row.discovery_latitude !== null && row.discovery_longitude !== null ? `<div><dt>Discovery point</dt><dd>${escape(row.discovery_label)} (${escape(savedPrecision)})</dd></div>` : ''}
         <div><dt>Rate version</dt><dd>${row.rate_version}</dd></div>
       </dl>
       ${row.accessibility ? `<h3>Accessibility</h3><p>${escape(row.accessibility)}</p>` : ''}
@@ -226,8 +243,29 @@ function listingForm(row: ListingRow, session: Session, options: { error?: strin
   </div>`
 }
 
-export function dashboard(db: SQL, config: Config) {
+function locationLookup(lookup: ListingLookup) {
+  return `<search aria-label="Find listing map point">
+    ${field({ name: 'place', label: 'Address or landmark', value: lookup.query, type: 'search', max: 200 })}
+    <button type="submit" name="findPlace" value="1" formnovalidate class="button secondary">Find map point</button>
+    <p class="field-help"><a href="https://www.geoapify.com/">Geoapify</a> · <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></p>
+    ${lookup.notice ? `<p role="status">${escape(lookup.notice)}</p>` : ''}
+    ${lookup.results.length ? `<ul>${lookup.results.map(result => {
+      const point = new URLSearchParams({ label: result.label, lat: String(result.latitude), lon: String(result.longitude) })
+      return `<li><button type="submit" name="placePoint" value="${escape(point.toString())}" formnovalidate class="button secondary">Use ${escape(result.label)}</button></li>`
+    }).join('')}</ul>` : ''}
+  </search>`
+}
+
+export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocationSearch(config.geoapifyApiKey)) {
   const requireSession = async (request: Request) => currentSession(db, request)
+
+  const renderListing = (row: ListingRow, session: Session, options: Parameters<typeof listingForm>[2] = {}) =>
+    listingForm(row, session, {
+      ...options,
+      ...(searchPlaces && can(session, 'listing.edit')
+        ? { lookup: options.lookup ?? { query: options.draft?.place ?? '', results: [] } }
+        : {}),
+    })
 
   return new Elysia({ name: 'operator-dashboard' })
     .get('/', async ({ request }) => {
@@ -448,7 +486,7 @@ export function dashboard(db: SQL, config: Config) {
       const listing = await loadListing(db, session.operatorId, params.id)
       if (!listing) return shell(session, { title: 'Listing unavailable', active: 'listings', status: 404,
         content: errorPanel('This listing is not available to your operator.', '/listings') })
-      return shell(session, { title: listing.title, active: 'listings', content: listingForm(listing, session) })
+      return shell(session, { title: listing.title, active: 'listings', content: renderListing(listing, session) })
     })
     .post('/listings/:id', async ({ params, request }) => {
       const session = await requireSession(request)
@@ -459,23 +497,40 @@ export function dashboard(db: SQL, config: Config) {
       const listing = await loadListing(db, session.operatorId, params.id)
       if (!listing) return shell(session, { title: 'Listing unavailable', active: 'listings', status: 404,
         content: errorPanel('This listing is not available to your operator.', '/listings') })
+      const respond = (options: Parameters<typeof listingForm>[2], status = 200) =>
+        shell(session, { title: listing.title, active: 'listings', status,
+          content: renderListing(listing, session, { ...options, draft: form }) })
+      if (form.findPlace === '1' || form.placePoint !== undefined) {
+        if (!searchPlaces) return forbidden()
+        const query = (form.place ?? '').trim().slice(0, 200)
+        if (form.placePoint !== undefined) {
+          const point = new URLSearchParams(form.placePoint)
+          const selected = submittedPoint(point.get('label') ?? '', point.get('lat') ?? '', point.get('lon') ?? '')
+          return respond({ lookup: { query, results: [], selected, notice: selected
+            ? 'Review the public coordinates and precision, then save the listing.'
+            : 'Choose a valid place or enter coordinates.' } }, selected ? 200 : 422)
+        }
+        if (query.length < 3) return respond({ lookup: { query, results: [], notice: 'Enter at least three characters.' } })
+        try {
+          const results = await searchPlaces(query)
+          return respond({ lookup: { query, results, notice: results.length ? undefined
+            : 'No matching places. Try another address or enter coordinates.' } })
+        } catch {
+          return respond({ lookup: { query, results: [], notice: 'Place lookup is temporarily unavailable. You can enter coordinates.' } })
+        }
+      }
       const title = (form.title ?? '').trim()
       const description = (form.description ?? '').trim()
       const capacity = Number(form.capacity)
       const price = Number(form.price)
-      if (title.length < 3 || title.length > 120) return shell(session, { title: listing.title, active: 'listings',
-        content: listingForm(listing, session, { error: 'Enter a title between 3 and 120 characters.' }) })
-      if (description.length < 10 || description.length > 4000) return shell(session, { title: listing.title, active: 'listings',
-        content: listingForm(listing, session, { error: 'Enter a description between 10 and 4,000 characters.' }) })
-      if (!Number.isInteger(capacity) || capacity < 1 || capacity > 10000) return shell(session, { title: listing.title, active: 'listings',
-        content: listingForm(listing, session, { error: 'Capacity must be a whole number between 1 and 10,000.' }) })
+      if (title.length < 3 || title.length > 120) return respond({ error: 'Enter a title between 3 and 120 characters.' })
+      if (description.length < 10 || description.length > 4000) return respond({ error: 'Enter a description between 10 and 4,000 characters.' })
+      if (!Number.isInteger(capacity) || capacity < 1 || capacity > 10000) return respond({ error: 'Capacity must be a whole number between 1 and 10,000.' })
       const priceMinor = Math.round(price * 100)
-      if (!Number.isSafeInteger(priceMinor) || priceMinor < 100) return shell(session, { title: listing.title, active: 'listings',
-        content: listingForm(listing, session, { error: 'Enter a price of at least ₦1.00.' }) })
+      if (!Number.isSafeInteger(priceMinor) || priceMinor < 100) return respond({ error: 'Enter a price of at least ₦1.00.' })
       const photo = (form.photo ?? '').trim()
       if (photo && !photo.startsWith('/media/') && !/^https:\/\//.test(photo))
-        return shell(session, { title: listing.title, active: 'listings',
-          content: listingForm(listing, session, { error: 'Use a local /media path or an approved HTTPS image URL.' }) })
+        return respond({ error: 'Use a local /media path or an approved HTTPS image URL.' })
       const discoveryLabel = (form.discoveryLabel ?? '').trim()
       const latRaw = (form.discoveryLatitude ?? '').trim()
       const lonRaw = (form.discoveryLongitude ?? '').trim()
@@ -486,16 +541,13 @@ export function dashboard(db: SQL, config: Config) {
       let nextPrecision: 'exact' | 'approximate' | null = null
       if (discoveryLabel || latRaw || lonRaw) {
         if (!discoveryLabel || discoveryLabel.length > 300 || /[\u0000-\u001f\u007f-\u009f]/.test(discoveryLabel))
-          return shell(session, { title: listing.title, active: 'listings', status: 422,
-            content: listingForm(listing, session, { error: 'Enter a public discovery label of up to 300 characters.' }) })
+          return respond({ error: 'Enter a public discovery label of up to 300 characters.' }, 422)
         const lat = latRaw === '' ? NaN : Number(latRaw)
         const lon = lonRaw === '' ? NaN : Number(lonRaw)
         if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180)
-          return shell(session, { title: listing.title, active: 'listings', status: 422,
-            content: listingForm(listing, session, { error: 'Enter both discovery latitude (-90 to 90) and longitude (-180 to 180).' }) })
+          return respond({ error: 'Enter both discovery latitude (-90 to 90) and longitude (-180 to 180).' }, 422)
         if (precisionRaw !== 'exact' && precisionRaw !== 'approximate')
-          return shell(session, { title: listing.title, active: 'listings', status: 422,
-            content: listingForm(listing, session, { error: 'Choose exact or approximate discovery precision.' }) })
+          return respond({ error: 'Choose exact or approximate discovery precision.' }, 422)
         nextLabel = discoveryLabel
         nextLat = lat
         nextLon = lon
@@ -519,7 +571,7 @@ export function dashboard(db: SQL, config: Config) {
       })
       const fresh = await loadListing(db, session.operatorId, listing.id)
       return shell(session, { title: fresh!.title, active: 'listings',
-        content: listingForm(fresh!, session, { notice: 'Listing saved.' }) })
+        content: renderListing(fresh!, session, { notice: 'Listing saved.' }) })
     })
     .post('/listings/:id/publish', async ({ params, request }) => {
       const session = await requireSession(request)

@@ -72,8 +72,8 @@ export function publicResource(row: ResourceRow): PublicResource {
     ...(hasPoint ? {
       discoveryPoint: {
         label: row.discovery_label!,
-        latitude: Number(row.discovery_latitude),
-        longitude: Number(row.discovery_longitude),
+        latitude: row.discovery_precision === 'approximate' ? Math.round(Number(row.discovery_latitude) * 100) / 100 : Number(row.discovery_latitude),
+        longitude: row.discovery_precision === 'approximate' ? Math.round(Number(row.discovery_longitude) * 100) / 100 : Number(row.discovery_longitude),
         precision: row.discovery_precision!,
       },
     } : {}),

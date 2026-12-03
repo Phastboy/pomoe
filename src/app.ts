@@ -12,13 +12,13 @@ import { dashboard } from './features/dashboard'
  * Composition root. The guest-facing surface is a versioned JSON API; the
  * operator surface is a server-rendered dashboard with its own session.
  */
-export function createApp(db: SQL, config: Config) {
+export function createApp(db: SQL, config: Config, searchPlaces?: Parameters<typeof dashboard>[2]) {
   return new Elysia({ name: 'venues-and-stays' })
     .use(staticAssets())
     .use(bookingApi(db, config))
     .use(simulatedProvider(db))
     .use(authRoutes(db, config))
-    .use(dashboard(db, config))
+    .use(dashboard(db, config, searchPlaces))
     .use(events(db))
     .use(eventInventory(db, config))
 }
