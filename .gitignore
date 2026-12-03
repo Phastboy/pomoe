@@ -1,0 +1,8 @@
+node_modules/
+server
+.env
+.data/
+.artifacts/
+*.log
+*.trace
+*.bun

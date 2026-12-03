@@ -1,0 +1,634 @@
+import { afterAll, expect, test } from 'bun:test'
+import { randomBytes } from 'node:crypto'
+import { SQL } from 'bun'
+import { createApp } from '../../src/app'
+import { loadConfig } from '../../src/config'
+
+const databaseUrl = process.env.VENUES_TEST_DATABASE_URL ?? process.env.DATABASE_URL
+const serviceToken = 'local-sandbox-service-token-0123456789abcdefghijkl'
+const password = process.env.SEED_PASSWORD || 'haven-demo-password'
+const origin = 'http://localhost:3200'
+
+const venueA = '0a200000-0000-4000-8000-000000000001'
+const stayA = '0a200000-0000-4000-8000-000000000002'
+const draftA = '0a200000-0000-4000-8000-000000000003'
+const venueB = '0b200000-0000-4000-8000-000000000001'
+const stayB = '0b200000-0000-4000-8000-000000000002'
+
+const db = new SQL(databaseUrl ?? 'postgresql://unused@127.0.0.1:1/unused', { max: 10 })
+const config = loadConfig({
+  DATABASE_URL: databaseUrl,
+  SERVICE_TOKEN: serviceToken,
+  PUBLIC_URL: origin,
+  HAVEN_SANDBOX_RETURN_URL: 'http://localhost:3101/venues/checkout',
+  QUOTE_MINUTES: '10',
+  HOLD_MINUTES: '15',
+})
+const app = createApp(db, config)
+
+let confirmedVenueReservation = ''
+
+type Json = Record<string, any>
+
+function service(extra: Record<string, string> = {}) {
+  return { authorization: 'Bearer ' + serviceToken, 'content-type': 'application/json', ...extra }
+}
+
+async function call(path: string, init: RequestInit = {}) {
+  return app.fetch(new Request(origin + path, init))
+}
+
+async function body(response: Response): Promise<Json> {
+  return response.json() as Promise<Json>
+}
+
+async function postJson(path: string, value: unknown, headers: Record<string, string> = service()) {
+  return call(path, { method: 'POST', headers, body: JSON.stringify(value) })
+}
+
+function proof() {
+  return randomBytes(32).toString('base64url')
+}
+
+async function quote(value: Json) {
+  const response = await postJson('/api/v1/haven/sandbox/quotes', value)
+  return { response, payload: await body(response) }
+}
+
+async function hold(quoteId: string, guestName = 'Haven Guest') {
+  const buyerRef = crypto.randomUUID()
+  const reservationProof = proof()
+  const idempotencyKey = crypto.randomUUID()
+  const request = { quoteId, buyerRef, guestName, idempotencyKey, proof: reservationProof }
+  const response = await postJson('/api/v1/haven/sandbox/reservations', request)
+  const payload = await body(response)
+  return { response, payload, request, buyerRef, idempotencyKey, proof: reservationProof }
+}
+
+function paymentParts(paymentUrl: string) {
+  const url = new URL(paymentUrl)
+  return {
+    id: url.pathname.split('/').pop()!,
+    token: url.searchParams.get('token')!,
+    path: url.pathname + url.search,
+  }
+}
+
+async function payProvider(paymentUrl: string, action: 'pay' | 'fail' = 'pay') {
+  const parts = paymentParts(paymentUrl)
+  return call(`/sandbox/pay/${parts.id}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token: parts.token, action }).toString(),
+  })
+}
+
+async function status(reservationId: string, reservationProof: string) {
+  const response = await call(`/api/v1/haven/sandbox/reservations/${reservationId}`, {
+    headers: service({ 'x-reservation-proof': reservationProof }),
+  })
+  return { response, payload: await body(response) }
+}
+
+async function signIn(email: string) {
+  const response = await call('/sign-in', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ email, password }).toString(),
+  })
+  return { response, cookie: response.headers.get('set-cookie')?.split(';')[0] ?? '' }
+}
+
+async function csrf(cookie: string, path: string) {
+  const response = await call(path, { headers: { cookie } })
+  const html = await response.text()
+  const match = /name="_csrf" value="([^"]+)"/.exec(html)
+  if (!match) throw new Error(`No CSRF token on ${path}`)
+  return match[1]!
+}
+
+function form(values: Record<string, string>) {
+  return {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(values).toString(),
+  }
+}
+
+afterAll(async () => {
+  await db.close()
+})
+
+test.skipIf(!databaseUrl)('health, service authentication and catalog isolation are enforced', async () => {
+  const health = await call('/health')
+  expect(health.status).toBe(200)
+  expect(await body(health)).toEqual({ status: 'ok', liveSales: false })
+
+  const unauthenticated = await postJson('/api/v1/haven/sandbox/quotes', {
+    resourceId: venueA, kind: 'venue', guestCount: 1, date: '2027-07-01', start: '10:00', end: '11:00',
+  }, {})
+  expect(unauthenticated.status).toBe(401)
+  expect((await body(unauthenticated)).error.code).toBe('SERVICE_UNAUTHORIZED')
+
+  const wrongToken = await postJson('/api/v1/haven/sandbox/quotes', {}, {
+    authorization: 'Bearer wrong-token', 'content-type': 'application/json',
+  })
+  expect(wrongToken.status).toBe(401)
+
+  const catalog = await call('/api/v1/catalog/resources')
+  expect(catalog.status).toBe(200)
+  expect(catalog.headers.get('cache-control')).toBe('no-store')
+  const listed = (await body(catalog)).resources as Json[]
+  expect(listed.map(resource => resource.id).sort()).toEqual([venueA, stayA, venueB, stayB].sort())
+  expect(listed.some(resource => resource.id === draftA)).toBe(false)
+
+  const venues = await body(await call('/api/v1/catalog/resources?kind=venue'))
+  expect(venues.resources.map((resource: Json) => resource.id).sort()).toEqual([venueA, venueB].sort())
+  const search = await body(await call('/api/v1/catalog/resources?q=Amber'))
+  expect(search.resources.map((resource: Json) => resource.title)).toEqual(['The Amber Room'])
+  const paged = await body(await call('/api/v1/catalog/resources?limit=2'))
+  expect(paged.resources).toHaveLength(2)
+  expect(typeof paged.nextCursor).toBe('string')
+
+  expect((await call('/api/v1/catalog/resources/' + draftA)).status).toBe(404)
+  expect((await call('/api/v1/catalog/resources/0c200000-0000-4000-8000-000000000001')).status).toBe(404)
+  expect((await call('/api/v1/catalog/resources/not-a-uuid')).status).toBe(404)
+})
+
+test.skipIf(!databaseUrl)('a venue quote is held, paid idempotently and confirmed with arrival details', async () => {
+  const priced = await quote({
+    resourceId: venueA, kind: 'venue', guestCount: 8, date: '2027-07-05', start: '18:00', end: '21:00',
+  })
+  expect(priced.response.status).toBe(200)
+  expect(priced.payload.quote).toMatchObject({
+    resourceId: venueA,
+    kind: 'venue',
+    guestCount: 8,
+    startsAt: '2027-07-05T17:00:00.000Z',
+    endsAt: '2027-07-05T20:00:00.000Z',
+    amountMinor: 7_500_000,
+    currency: 'NGN',
+    rateVersion: 1,
+  })
+  expect(priced.payload.quote.breakdown).toEqual({
+    unit: 'hour', units: 3, unitAmountMinor: 2_500_000, totalMinor: 7_500_000,
+  })
+  expect(priced.payload.quote.policy.operatorCancellation).toBe('full_refund')
+
+  const held = await hold(priced.payload.quote.id, 'Ada Okafor')
+  expect(held.response.status).toBe(201)
+  const reservation = held.payload.reservation
+  confirmedVenueReservation = reservation.id
+  expect(reservation).toMatchObject({
+    resourceTitle: 'The Amber Room',
+    inventoryState: 'held',
+    paymentState: 'pending',
+    fulfilmentState: 'awaiting_payment',
+    refundState: 'none',
+    guestName: 'Ada Okafor',
+  })
+  expect(reservation.reference).toMatch(/^VS-[0-9A-F]{8}$/)
+  expect(held.payload.payment.state).toBe('pending')
+  expect(held.payload.paymentUrl).toContain('/sandbox/pay/')
+  expect(held.payload.paymentUrl).toContain('token=')
+
+  const replay = await postJson('/api/v1/haven/sandbox/reservations', held.request)
+  expect(replay.status).toBe(201)
+  expect((await body(replay)).reservation.id).toBe(reservation.id)
+  const conflict = await postJson('/api/v1/haven/sandbox/reservations', {
+    ...held.request, guestName: 'Someone Else',
+  })
+  expect(conflict.status).toBe(409)
+  expect((await body(conflict)).error.code).toBe('IDEMPOTENCY_CONFLICT')
+
+  const parts = paymentParts(held.payload.paymentUrl)
+  const paymentPage = await call(parts.path)
+  expect(paymentPage.status).toBe(200)
+  const paymentHtml = await paymentPage.text()
+  expect(paymentHtml).toContain('Simulated payment')
+  expect(paymentHtml).toContain('₦75,000.00')
+
+  const paid = await payProvider(held.payload.paymentUrl)
+  expect(paid.status).toBe(200)
+  expect(await paid.text()).toContain('Payment paid')
+
+  const confirmed = await status(reservation.id, held.proof)
+  expect(confirmed.response.status).toBe(200)
+  expect(confirmed.payload.reservation).toMatchObject({
+    inventoryState: 'confirmed',
+    paymentState: 'paid',
+    fulfilmentState: 'confirmed',
+    refundState: 'none',
+  })
+  expect(confirmed.payload.reservation.confirmedAt).toBeTruthy()
+  expect(confirmed.payload.reservation.arrival.address).toContain('Victoria Island')
+  expect(confirmed.payload.payment.state).toBe('paid')
+  expect(confirmed.payload.payment.verifiedAt).toBeTruthy()
+
+  const impostor = await status(reservation.id, proof())
+  expect(impostor.response.status).toBe(403)
+  expect(impostor.payload.error.code).toBe('BUYER_MISMATCH')
+})
+
+test.skipIf(!databaseUrl)('an overnight stay is confirmed, then manager cancellation exposes a refund after payout', async () => {
+  const priced = await quote({
+    resourceId: stayA, kind: 'stay', guestCount: 2, checkIn: '2027-08-10', checkOut: '2027-08-13',
+  })
+  expect(priced.response.status).toBe(200)
+  expect(priced.payload.quote).toMatchObject({
+    checkIn: '2027-08-10', checkOut: '2027-08-13', amountMinor: 25_500_000,
+  })
+  expect(priced.payload.quote.breakdown.units).toBe(3)
+  const held = await hold(priced.payload.quote.id, 'Bisi Adeyemi')
+  expect(held.response.status).toBe(201)
+  const reservationId = held.payload.reservation.id as string
+  expect((await payProvider(held.payload.paymentUrl)).status).toBe(200)
+  const confirmed = await status(reservationId, held.proof)
+  expect(confirmed.payload.reservation.inventoryState).toBe('confirmed')
+  expect(confirmed.payload.reservation.arrival.address).toContain('Victoria Island')
+
+  const [payout] = await db`
+    SELECT state, amount_minor FROM operator_payout WHERE reservation_id = ${reservationId}::uuid
+  ` as Array<{ state: string; amount_minor: number }>
+  expect(payout).toEqual({ state: 'paid', amount_minor: 25_500_000 })
+
+  const frontDesk = await signIn('frontdesk@lagos-terrace.test')
+  expect(frontDesk.response.status).toBe(303)
+  const frontDeskCsrf = await csrf(frontDesk.cookie, '/bookings/' + reservationId)
+  const denied = await call(`/bookings/${reservationId}/cancel`, {
+    ...form({ _csrf: frontDeskCsrf, reason: 'Front desk should not cancel' }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: frontDesk.cookie },
+  })
+  expect(denied.status).toBe(403)
+  const stillConfirmed = await status(reservationId, held.proof)
+  expect(stillConfirmed.payload.reservation.inventoryState).toBe('confirmed')
+
+  const manager = await signIn('manager@lagos-terrace.test')
+  expect(manager.response.status).toBe(303)
+  const managerCsrf = await csrf(manager.cookie, '/bookings/' + reservationId)
+  const cancelled = await call(`/bookings/${reservationId}/cancel`, {
+    ...form({ _csrf: managerCsrf, reason: 'Venue maintenance overrun' }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
+  })
+  expect(cancelled.status).toBe(303)
+  expect(cancelled.headers.get('location')).toBe('/bookings/' + reservationId)
+
+  const cancelledArrival = await call(`/bookings/${reservationId}/arrival`, {
+    ...form({ _csrf: await csrf(manager.cookie, '/bookings/' + reservationId) }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
+  })
+  expect(cancelledArrival.status).toBe(409)
+  expect(await cancelledArrival.text()).toContain('This reservation is cancelled and cannot arrive.')
+
+  const cancelledStatus = await status(reservationId, held.proof)
+  expect(cancelledStatus.payload.reservation.inventoryState).toBe('cancelled')
+  expect(cancelledStatus.payload.reservation.cancellationReason).toBe('Venue maintenance overrun')
+  expect(cancelledStatus.payload.reservation.cancelledAt).toBeTruthy()
+
+  const requested = await call(`/api/v1/haven/sandbox/reservations/${reservationId}/refund-requests`, {
+    method: 'POST', headers: service({ 'x-reservation-proof': held.proof }),
+    body: JSON.stringify({ reason: 'Operator cancelled the stay' }),
+  })
+  expect(requested.status).toBe(201)
+  const requestedPayload = await body(requested)
+  expect(requestedPayload.refund.state).toBe('requested')
+  expect(requestedPayload.refund.attempts).toBe(0)
+  expect(requestedPayload.reservation.refundState).toBe('requested')
+
+  const refunded = await call(`/api/v1/haven/sandbox/reservations/${reservationId}/refund-requests/refresh`, {
+    method: 'POST', headers: service({ 'x-reservation-proof': held.proof }),
+  })
+  expect(refunded.status).toBe(200)
+  const refundedPayload = await body(refunded)
+  expect(refundedPayload.refund.state).toBe('refunded')
+  expect(refundedPayload.refund.attempts).toBe(1)
+  expect(refundedPayload.refund.providerEvidence.status).toBe('processed')
+  expect(refundedPayload.refund.providerEvidence.originalPaymentReference)
+    .toBe(refundedPayload.payment.providerReference)
+  expect(refundedPayload.reservation.refundState).toBe('refunded')
+
+  const replay = await call(`/api/v1/haven/sandbox/reservations/${reservationId}/refund-requests`, {
+    method: 'POST', headers: service({ 'x-reservation-proof': held.proof }),
+    body: JSON.stringify({ reason: 'Replay' }),
+  })
+  expect(replay.status).toBe(201)
+  const replayed = await body(replay)
+  expect(replayed.refund.id).toBe(refundedPayload.refund.id)
+  expect(replayed.refund.attempts).toBe(1)
+
+  const [refundCount] = await db`
+    SELECT count(*)::int AS count FROM refund_request WHERE reservation_id = ${reservationId}::uuid
+  ` as Array<{ count: number }>
+  expect(refundCount!.count).toBe(1)
+  const [payoutAfter] = await db`
+    SELECT state FROM operator_payout WHERE reservation_id = ${reservationId}::uuid
+  ` as Array<{ state: string }>
+  expect(payoutAfter!.state).toBe('paid')
+})
+
+test.skipIf(!databaseUrl)('operator roles and publication are enforced by the server', async () => {
+  const unapproved = await signIn('owner@unapproved-arena.test')
+  expect(unapproved.response.status).toBe(403)
+  expect(await unapproved.response.text()).toContain('not approved for the pilot')
+  const revoked = await signIn('revoked@lagos-terrace.test')
+  expect(revoked.response.status).toBe(303)
+  expect(revoked.response.headers.get('location')).toBe('/sign-in?error=invalid')
+
+  const frontDesk = await signIn('frontdesk@lagos-terrace.test')
+  expect((await call('/team', { headers: { cookie: frontDesk.cookie } })).status).toBe(403)
+  expect((await call('/audit', { headers: { cookie: frontDesk.cookie } })).status).toBe(403)
+  expect((await call('/listings', { headers: { cookie: frontDesk.cookie } })).status).toBe(200)
+
+  const manager = await signIn('manager@lagos-terrace.test')
+  expect((await call('/team', { headers: { cookie: manager.cookie } })).status).toBe(403)
+  expect((await call('/audit', { headers: { cookie: manager.cookie } })).status).toBe(200)
+  expect((await call('/bookings', { headers: { cookie: manager.cookie } })).status).toBe(200)
+
+  const owner = await signIn('owner@lagos-terrace.test')
+  expect((await call('/team', { headers: { cookie: owner.cookie } })).status).toBe(200)
+  expect((await call('/team', { headers: { cookie: 'vs_operator_session=' + 'x'.repeat(43) } })).status)
+    .toBe(303)
+
+  const ownerCsrf = await csrf(owner.cookie, '/listings/' + draftA)
+  const published = await call(`/listings/${draftA}/publish`, {
+    ...form({ _csrf: ownerCsrf }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: owner.cookie },
+  })
+  expect(published.status).toBe(303)
+  const publicAfterPublish = await body(await call('/api/v1/catalog/resources'))
+  expect(publicAfterPublish.resources.some((resource: Json) => resource.id === draftA)).toBe(true)
+
+  const refreshedCsrf = await csrf(owner.cookie, '/listings/' + draftA)
+  const unpublished = await call(`/listings/${draftA}/unpublish`, {
+    ...form({ _csrf: refreshedCsrf }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: owner.cookie },
+  })
+  expect(unpublished.status).toBe(303)
+  const publicAfterUnpublish = await body(await call('/api/v1/catalog/resources'))
+  expect(publicAfterUnpublish.resources.some((resource: Json) => resource.id === draftA)).toBe(false)
+})
+
+test.skipIf(!databaseUrl)('blocked inventory is rejected while adjacent slots remain bookable', async () => {
+  const manager = await signIn('manager@lagos-terrace.test')
+  const token = await csrf(manager.cookie, '/calendar')
+  const blocked = await call('/calendar/blocks', {
+    ...form({ _csrf: token, resourceId: venueA, date: '2027-07-20', start: '09:00', end: '11:00',
+      reason: 'Private maintenance' }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
+  })
+  expect(blocked.status).toBe(303)
+
+  const overlapping = await quote({
+    resourceId: venueA, kind: 'venue', guestCount: 2, date: '2027-07-20', start: '10:00', end: '12:00',
+  })
+  expect(overlapping.response.status).toBe(409)
+  expect(overlapping.payload.error.code).toBe('UNAVAILABLE')
+
+  const adjacent = await quote({
+    resourceId: venueA, kind: 'venue', guestCount: 2, date: '2027-07-20', start: '11:00', end: '12:00',
+  })
+  expect(adjacent.response.status).toBe(200)
+  expect(adjacent.payload.quote.amountMinor).toBe(2_500_000)
+
+  const frontDesk = await signIn('frontdesk@lagos-terrace.test')
+  const denied = await call('/calendar/blocks', {
+    ...form({ _csrf: await csrf(frontDesk.cookie, '/bookings/' + confirmedVenueReservation),
+      resourceId: venueA, date: '2027-07-22', start: '09:00', end: '10:00', reason: 'No capability' }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: frontDesk.cookie },
+  })
+  expect(denied.status).toBe(403)
+})
+
+test.skipIf(!databaseUrl)('concurrent holds serialize per resource and only one wins', async () => {
+  const slot = { resourceId: venueA, kind: 'venue', guestCount: 2,
+    date: '2027-09-01', start: '10:00', end: '12:00' }
+  const [first, second] = await Promise.all([quote(slot), quote(slot)])
+  expect(first.response.status).toBe(200)
+  expect(second.response.status).toBe(200)
+
+  const [left, right] = await Promise.all([
+    hold(first.payload.quote.id, 'Guest One'),
+    hold(second.payload.quote.id, 'Guest Two'),
+  ])
+  expect([left.response.status, right.response.status].sort()).toEqual([201, 409])
+  const winner = left.response.status === 201 ? left : right
+  const loser = left.response.status === 409 ? left : right
+  expect(loser.payload.error.code).toBe('UNAVAILABLE')
+  expect((await status(winner.payload.reservation.id, winner.proof)).payload.reservation.inventoryState)
+    .toBe('held')
+
+  const [occupancy] = await db`
+    SELECT count(*)::int AS count FROM occupancy
+    WHERE resource_id = ${venueA}::uuid AND kind = 'hold'
+      AND venue_period && tstzrange('2027-09-01T09:00:00Z', '2027-09-01T11:00:00Z', '[)')
+  ` as Array<{ count: number }>
+  expect(occupancy!.count).toBe(1)
+})
+
+test.skipIf(!databaseUrl)('a verified payment after hold expiry reconciles without displacing inventory', async () => {
+  const priced = await quote({
+    resourceId: venueA, kind: 'venue', guestCount: 2, date: '2027-09-10', start: '10:00', end: '11:00',
+  })
+  const held = await hold(priced.payload.quote.id, 'Late Guest')
+  const reservationId = held.payload.reservation.id as string
+  expect((await payProvider(held.payload.paymentUrl)).status).toBe(200)
+  await db`UPDATE reservation SET hold_expires_at = now() - interval '1 minute'
+    WHERE id = ${reservationId}::uuid`
+
+  const reconciled = await status(reservationId, held.proof)
+  expect(reconciled.payload.reservation).toMatchObject({
+    inventoryState: 'reconciliation', paymentState: 'paid', fulfilmentState: 'blocked',
+  })
+  expect(reconciled.payload.reservation.arrival).toBeUndefined()
+
+  const manager = await signIn('manager@lagos-terrace.test')
+  const arrival = await call(`/bookings/${reservationId}/arrival`, {
+    ...form({ _csrf: await csrf(manager.cookie, '/bookings/' + reservationId) }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
+  })
+  expect(arrival.status).toBe(409)
+  expect(await arrival.text()).toContain('Arrival can only be confirmed after payment verification.')
+
+  const [occupied] = await db`
+    SELECT count(*)::int AS count FROM occupancy
+    WHERE reservation_id = ${reservationId}::uuid AND kind = 'reservation'
+  ` as Array<{ count: number }>
+  expect(occupied!.count).toBe(0)
+
+  const requested = await call(`/api/v1/haven/sandbox/reservations/${reservationId}/refund-requests`, {
+    method: 'POST', headers: service({ 'x-reservation-proof': held.proof }),
+    body: JSON.stringify({ reason: 'Payment reconciled after hold expiry' }),
+  })
+  expect(requested.status).toBe(201)
+  const refunded = await call(`/api/v1/haven/sandbox/reservations/${reservationId}/refund-requests/refresh`, {
+    method: 'POST', headers: service({ 'x-reservation-proof': held.proof }),
+  })
+  expect((await body(refunded)).refund.state).toBe('refunded')
+})
+
+test.skipIf(!databaseUrl)('failed payments and stale rates cannot confirm a reservation', async () => {
+  const priced = await quote({
+    resourceId: venueA, kind: 'venue', guestCount: 2, date: '2027-09-20', start: '10:00', end: '11:00',
+  })
+  const held = await hold(priced.payload.quote.id, 'Declined Guest')
+  expect((await payProvider(held.payload.paymentUrl, 'fail')).status).toBe(200)
+  const failed = await status(held.payload.reservation.id, held.proof)
+  expect(failed.payload.reservation).toMatchObject({
+    inventoryState: 'held', paymentState: 'failed', fulfilmentState: 'awaiting_payment',
+  })
+  const ineligible = await call(
+    `/api/v1/haven/sandbox/reservations/${held.payload.reservation.id}/refund-requests`,
+    { method: 'POST', headers: service({ 'x-reservation-proof': held.proof }), body: '{}' },
+  )
+  expect(ineligible.status).toBe(409)
+  expect((await body(ineligible)).error.code).toBe('REFUND_NOT_ELIGIBLE')
+
+  const stale = await quote({
+    resourceId: venueA, kind: 'venue', guestCount: 2, date: '2027-09-25', start: '10:00', end: '11:00',
+  })
+  expect(stale.response.status).toBe(200)
+  await db`INSERT INTO resource_rate (resource_id, version, price_minor, currency, basis)
+    VALUES (${venueA}::uuid, 2, 2600000, 'NGN', 'hour')
+    ON CONFLICT (resource_id, version) DO NOTHING`
+  const rejected = await hold(stale.payload.quote.id, 'Stale Guest')
+  expect(rejected.response.status).toBe(409)
+  expect(rejected.payload.error.code).toBe('RATE_CHANGED')
+})
+
+test.skipIf(!databaseUrl)('time, capacity and kind validation fail before any reservation exists', async () => {
+  const past = await quote({
+    resourceId: venueA, kind: 'venue', guestCount: 1, date: '2020-01-01', start: '10:00', end: '11:00',
+  })
+  expect(past.response.status).toBe(409)
+  expect(past.payload.error.code).toBe('SLOT_IN_PAST')
+
+  const wrongKind = await quote({
+    resourceId: venueA, kind: 'stay', guestCount: 1, checkIn: '2027-10-01', checkOut: '2027-10-02',
+  })
+  expect(wrongKind.response.status).toBe(422)
+  expect(wrongKind.payload.error.code).toBe('KIND_MISMATCH')
+
+  const tooMany = await quote({
+    resourceId: venueA, kind: 'venue', guestCount: 121, date: '2027-10-01', start: '10:00', end: '11:00',
+  })
+  expect(tooMany.response.status).toBe(409)
+  expect(tooMany.payload.error.code).toBe('CAPACITY_EXCEEDED')
+
+  const dst = await quote({
+    resourceId: venueB, kind: 'venue', guestCount: 2, date: '2027-03-28', start: '01:00', end: '03:00',
+  })
+  expect(dst.response.status).toBe(409)
+  expect(dst.payload.error.code).toBe('AMBIGUOUS_LOCAL_TIME')
+
+  const stay = await quote({
+    resourceId: stayB, kind: 'stay', guestCount: 2, checkIn: '2027-03-27', checkOut: '2027-03-29',
+  })
+  expect(stay.response.status).toBe(200)
+  expect(stay.payload.quote.breakdown.units).toBe(2)
+  expect(stay.payload.quote.amountMinor).toBe(24_000_000)
+
+  const invalidRange = await quote({
+    resourceId: venueA, kind: 'venue', guestCount: 1, date: '2027-10-01', start: '12:00', end: '11:00',
+  })
+  expect(invalidRange.response.status).toBe(422)
+  expect(invalidRange.payload.error.code).toBe('INVALID_TIME')
+})
+
+test.skipIf(!databaseUrl)('overlapping operator blocks are rejected and discovery points validate bounds and precision', async () => {
+  const manager = await signIn('manager@lagos-terrace.test')
+  const priced = await quote({
+    resourceId: venueA, kind: 'venue', guestCount: 2, date: '2027-10-15', start: '14:00', end: '16:00',
+  })
+  expect(priced.response.status).toBe(200)
+  const held = await hold(priced.payload.quote.id, 'Overlap Test Guest')
+  expect(held.response.status).toBe(201)
+
+  const blockCsrf = await csrf(manager.cookie, '/calendar')
+  const conflictingBlock = await call('/calendar/blocks', {
+    ...form({
+      _csrf: blockCsrf,
+      resourceId: venueA,
+      date: '2027-10-15',
+      start: '15:00',
+      end: '17:00',
+      reason: 'Conflicting maintenance',
+    }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
+  })
+  expect(conflictingBlock.status).toBe(303)
+  expect(decodeURIComponent(conflictingBlock.headers.get('location') ?? '')).toContain('overlaps an active hold or confirmed reservation')
+
+  const [blocksCount] = await db`
+    SELECT count(*)::int AS count FROM resource_block
+    WHERE resource_id = ${venueA}::uuid AND reason = 'Conflicting maintenance'
+  ` as Array<{ count: number }>
+  expect(blocksCount!.count).toBe(0)
+
+  const catalog = await body(await call('/api/v1/catalog/resources'))
+  const amber = (catalog.resources as Json[]).find(r => r.id === venueA)
+  const palm = (catalog.resources as Json[]).find(r => r.id === stayA)
+  expect(amber?.discoveryPoint).toEqual({
+    label: 'Victoria Island, Lagos', latitude: 6.4281, longitude: 3.4219, precision: 'exact',
+  })
+  expect(palm?.discoveryPoint).toEqual({
+    label: 'Victoria Island area, Lagos', latitude: 6.43, longitude: 3.425, precision: 'approximate',
+  })
+
+  const listingCsrf = await csrf(manager.cookie, '/listings/' + stayA)
+  const badLat = await call('/listings/' + stayA, {
+    ...form({
+      _csrf: listingCsrf,
+      title: 'Palm Suite',
+      description: 'A quiet garden suite with a king bed, linen sofa and a private terrace.',
+      capacity: '4',
+      price: '85000.00',
+      photo: '/media/palm-suite.svg',
+      accessibility: 'Ground-floor suite.',
+      discoveryLabel: 'Victoria Island area, Lagos',
+      discoveryLatitude: '95',
+      discoveryLongitude: '3.425',
+      discoveryPrecision: 'approximate',
+    }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
+  })
+  expect(badLat.status).toBe(422)
+  expect(await badLat.text()).toContain('Enter both discovery latitude')
+
+  const cleared = await call('/listings/' + stayA, {
+    ...form({
+      _csrf: await csrf(manager.cookie, '/listings/' + stayA),
+      title: 'Palm Suite',
+      description: 'A quiet garden suite with a king bed, linen sofa and a private terrace.',
+      capacity: '4',
+      price: '85000.00',
+      photo: '/media/palm-suite.svg',
+      accessibility: 'Ground-floor suite.',
+      discoveryLabel: '',
+      discoveryLatitude: '',
+      discoveryLongitude: '',
+      discoveryPrecision: 'approximate',
+    }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
+  })
+  expect(cleared.status).toBe(200)
+  const clearedCatalog = await body(await call('/api/v1/catalog/resources/' + stayA))
+  expect(clearedCatalog.resource.discoveryPoint).toBeUndefined()
+
+  // Restore seeded discovery point on stayA so catalog fixtures remain consistent.
+  await call('/listings/' + stayA, {
+    ...form({
+      _csrf: await csrf(manager.cookie, '/listings/' + stayA),
+      title: 'Palm Suite',
+      description: 'A quiet garden suite with a king bed, linen sofa and a private terrace. Nightly rate includes breakfast and a late checkout on request.',
+      capacity: '4',
+      price: '85000.00',
+      photo: '/media/palm-suite.svg',
+      accessibility: 'Ground-floor suite with a step-free shower and widened doorway.',
+      discoveryLabel: 'Victoria Island area, Lagos',
+      discoveryLatitude: '6.43',
+      discoveryLongitude: '3.425',
+      discoveryPrecision: 'approximate',
+    }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
+  })
+})

@@ -1,0 +1,27 @@
+{
+  "name": "venues-and-stays",
+  "private": true,
+  "type": "module",
+  "module": "src/index.ts",
+  "scripts": {
+    "dev": "bash scripts/dev.sh",
+    "start": "bun --no-env-file src/index.ts",
+    "build": "bun build --compile --minify-whitespace --minify-syntax --target bun --outfile server src/index.ts",
+    "typecheck": "bun check",
+    "test": "bash scripts/test.sh",
+    "test:db": "bash scripts/test.sh",
+    "db:migrate": "dbmate --no-dump-schema up",
+    "db:new": "dbmate new",
+    "seed": "bun --no-env-file scripts/seed.ts"
+  },
+  "dependencies": {
+    "elysia": "2.0.0-rc.5",
+    "typebox": "1.4.7"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7.0.2"
+  }
+}
