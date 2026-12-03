@@ -577,13 +577,32 @@ test.skipIf(!databaseUrl)('overlapping operator blocks are rejected and discover
   })
 
   const listing = '/listings/' + stayA
-  const search = await call(listing + '?place=Pilot+address', { headers: { cookie: manager.cookie } })
+  const draft = {
+    _csrf: await csrf(manager.cookie, listing),
+    place: 'Pilot address',
+    title: 'Draft Palm Suite',
+    description: 'An unsaved description for the Palm Suite.',
+    price: '86000.00',
+    discoveryPrecision: 'approximate',
+  }
+  const postListing = (values: Record<string, string>) => call(listing, {
+    ...form(values),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
+  })
+  const search = await postListing({ ...draft, findPlace: '1' })
+  expect(search.status).toBe(200)
   const searchHtml = await search.text()
   expect(searchHtml).toContain('Use Guest entrance, Victoria Island')
-  const choice = searchHtml.match(/href="([^"]+)"[^>]*>Use Guest entrance/)?.[1]?.replaceAll('&amp;', '&')
+  const choice = searchHtml.match(/name="placePoint" value="([^"]+)"/)?.[1]?.replaceAll('&amp;', '&')
   expect(choice).toBeDefined()
-  const selected = await call(choice!, { headers: { cookie: manager.cookie } })
+  const selected = await postListing({ ...draft, placePoint: choice! })
+  expect(selected.status).toBe(200)
   const chosen = await selected.text()
+  for (const html of [searchHtml, chosen]) {
+    expect(html).toContain('value="Draft Palm Suite"')
+    expect(html).toContain('An unsaved description for the Palm Suite.')
+    expect(html).toContain('value="86000.00"')
+  }
   expect(chosen).toContain('value="3.427"')
   expect(chosen).toContain('value="Victoria Island area, Lagos"')
   expect(chosen).not.toContain('value="Guest entrance, Victoria Island"')
@@ -608,7 +627,9 @@ test.skipIf(!databaseUrl)('overlapping operator blocks are rejected and discover
     headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
   })
   expect(badLat.status).toBe(422)
-  expect(await badLat.text()).toContain('Enter both discovery latitude')
+  const validationHtml = await badLat.text()
+  expect(validationHtml).toContain('Enter both discovery latitude')
+  expect(validationHtml).toContain('Find map point')
 
   const cleared = await call('/listings/' + stayA, {
     ...form({
@@ -627,6 +648,7 @@ test.skipIf(!databaseUrl)('overlapping operator blocks are rejected and discover
     headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
   })
   expect(cleared.status).toBe(200)
+  expect(await cleared.text()).toContain('Find map point')
   const clearedCatalog = await body(await call('/api/v1/catalog/resources/' + stayA))
   expect(clearedCatalog.resource.discoveryPoint).toBeUndefined()
 
