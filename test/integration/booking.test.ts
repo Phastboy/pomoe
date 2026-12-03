@@ -24,7 +24,9 @@ const config = loadConfig({
   QUOTE_MINUTES: '10',
   HOLD_MINUTES: '15',
 })
-const app = createApp(db, config)
+const app = createApp(db, config, async query => query === 'Pilot address'
+  ? [{ label: 'Guest entrance, Victoria Island', latitude: 6.43, longitude: 3.427 }]
+  : [])
 
 let confirmedVenueReservation = ''
 
@@ -571,10 +573,24 @@ test.skipIf(!databaseUrl)('overlapping operator blocks are rejected and discover
     label: 'Victoria Island, Lagos', latitude: 6.4281, longitude: 3.4219, precision: 'exact',
   })
   expect(palm?.discoveryPoint).toEqual({
-    label: 'Victoria Island area, Lagos', latitude: 6.43, longitude: 3.425, precision: 'approximate',
+    label: 'Victoria Island area, Lagos', latitude: 6.43, longitude: 3.43, precision: 'approximate',
   })
 
-  const listingCsrf = await csrf(manager.cookie, '/listings/' + stayA)
+  const listing = '/listings/' + stayA
+  const search = await call(listing + '?place=Pilot+address', { headers: { cookie: manager.cookie } })
+  const searchHtml = await search.text()
+  expect(searchHtml).toContain('Use Guest entrance, Victoria Island')
+  const choice = searchHtml.match(/href="([^"]+)"[^>]*>Use Guest entrance/)?.[1]?.replaceAll('&amp;', '&')
+  expect(choice).toBeDefined()
+  const selected = await call(choice!, { headers: { cookie: manager.cookie } })
+  const chosen = await selected.text()
+  expect(chosen).toContain('value="3.427"')
+  expect(chosen).toContain('value="Victoria Island area, Lagos"')
+  expect(chosen).not.toContain('value="Guest entrance, Victoria Island"')
+  const untouched = await body(await call('/api/v1/catalog/resources/' + stayA))
+  expect(untouched.resource.discoveryPoint.label).toBe('Victoria Island area, Lagos')
+
+  const listingCsrf = await csrf(manager.cookie, listing)
   const badLat = await call('/listings/' + stayA, {
     ...form({
       _csrf: listingCsrf,

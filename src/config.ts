@@ -11,6 +11,7 @@ export type Config = {
   holdMinutes: number
   quoteMinutes: number
   seedPassword: string
+  geoapifyApiKey?: string | undefined
 }
 
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]'])
@@ -74,6 +75,7 @@ export function loadConfig(source: EnvSource = Bun.env): Config {
     holdMinutes: readMinutes(source.HOLD_MINUTES, 15, 'HOLD_MINUTES'),
     quoteMinutes: readMinutes(source.QUOTE_MINUTES, 10, 'QUOTE_MINUTES'),
     seedPassword: source.SEED_PASSWORD || 'haven-demo-password',
+    geoapifyApiKey: source.GEOAPIFY_API_KEY?.trim() || undefined,
   }
 }
 

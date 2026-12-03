@@ -2,6 +2,7 @@ import type { SQL } from 'bun'
 import { Elysia } from 'elysia'
 import type { Config } from '../../config'
 import { ApiError } from '../../errors'
+import { geoapifyLocationSearch, submittedPoint, type PlacePoint } from '../location/places'
 import { addDays, isDate, localDateInZone, localTimeLabel, localTimeToUtc, nightsBetween } from '../../domain/time'
 import {
   badge, escape, field, formatDate, formatDateTime, money, page, textarea, type PageOptions,
@@ -166,9 +167,16 @@ function errorPanel(message: string, backHref = '/') {
     <p role="alert">${escape(message)}</p><p><a class="button secondary" href="${escape(backHref)}">Go back</a></p></section>`
 }
 
-function listingForm(row: ListingRow, session: Session, options: { error?: string; notice?: string } = {}) {
+function listingForm(row: ListingRow, session: Session, options: {
+  error?: string
+  notice?: string
+  lookup?: { query: string; results: PlacePoint[]; selected?: PlacePoint | undefined; notice?: string | undefined }
+} = {}) {
   const publish = can(session, 'listing.publish')
   const precision = row.discovery_precision ?? (row.kind === 'stay' ? 'approximate' : 'exact')
+  const publicLabel = precision === 'approximate'
+    ? row.discovery_label ?? (options.lookup?.selected ? row.public_location : '')
+    : options.lookup?.selected?.label ?? row.discovery_label ?? ''
   return `<section class="page-heading">
     <div><p class="eyebrow">${escape(row.property_name)} · ${escape(row.city)}</p>
       <h1>${escape(row.title)}</h1><p class="muted">${row.kind === 'venue' ? 'Bookable venue' : 'Bookable stay'} · ${escape(row.time_zone)}</p></div>
@@ -179,6 +187,7 @@ function listingForm(row: ListingRow, session: Session, options: { error?: strin
   <div class="two-column">
     <section class="panel">
       <h2>Listing details</h2>
+      ${options.lookup ? locationLookup(row.id, options.lookup) : ''}
       <form method="post" action="/listings/${escape(row.id)}" class="stack">
         <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
         ${field({ name: 'title', label: 'Title', value: row.title, required: true, max: 120 })}
@@ -187,10 +196,10 @@ function listingForm(row: ListingRow, session: Session, options: { error?: strin
         ${field({ name: 'price', label: `Price per ${row.basis} (NGN)`, value: (row.price_minor / 100).toFixed(2), type: 'number', min: 1, step: 0.01, required: true })}
         ${field({ name: 'photo', label: 'Photo path', value: row.photo_urls[0] ?? '', help: 'Use a local /media path or an owner-approved HTTPS image.' })}
         ${textarea({ name: 'accessibility', label: 'Accessibility details', value: row.accessibility, rows: 3 })}
-        ${field({ name: 'discoveryLabel', label: 'Public discovery label', value: row.discovery_label ?? '', max: 300, help: 'Public area or landmark shown in Haven discovery. Leave all discovery point fields blank to hide coordinates.' })}
+        ${field({ name: 'discoveryLabel', label: 'Public discovery label', value: publicLabel, max: 300, help: 'For private stays use a neighbourhood or landmark. Leave the label and both coordinates blank to remove the point.' })}
         <div class="field-row">
-          ${field({ name: 'discoveryLatitude', label: 'Discovery latitude', value: row.discovery_latitude !== null ? String(row.discovery_latitude) : '' })}
-          ${field({ name: 'discoveryLongitude', label: 'Discovery longitude', value: row.discovery_longitude !== null ? String(row.discovery_longitude) : '' })}
+          ${field({ name: 'discoveryLatitude', label: 'Discovery latitude', value: options.lookup?.selected ? String(options.lookup.selected.latitude) : row.discovery_latitude === null ? '' : String(row.discovery_latitude) })}
+          ${field({ name: 'discoveryLongitude', label: 'Discovery longitude', value: options.lookup?.selected ? String(options.lookup.selected.longitude) : row.discovery_longitude === null ? '' : String(row.discovery_longitude) })}
         </div>
         <div class="field">
           <label for="field-discoveryPrecision">Coordinate precision</label>
@@ -226,7 +235,23 @@ function listingForm(row: ListingRow, session: Session, options: { error?: strin
   </div>`
 }
 
-export function dashboard(db: SQL, config: Config) {
+function locationLookup(id: string, lookup: { query: string; results: PlacePoint[]; notice?: string | undefined }) {
+  const action = '/listings/' + id
+  return `<search>
+    <form method="get" action="${escape(action)}" aria-label="Find listing map point" class="stack">
+      ${field({ name: 'place', label: 'Address or landmark', value: lookup.query, type: 'search', required: true })}
+      <button type="submit" class="button secondary">Find map point</button>
+    </form>
+    <p class="field-help"><a href="https://www.geoapify.com/">Geoapify</a> · <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a></p>
+    ${lookup.notice ? `<p role="status">${escape(lookup.notice)}</p>` : ''}
+    ${lookup.results.length ? `<ul>${lookup.results.map(result => {
+      const query = new URLSearchParams({ label: result.label, lat: String(result.latitude), lon: String(result.longitude) })
+      return `<li><a href="${escape(action + '?' + query)}">Use ${escape(result.label)}</a></li>`
+    }).join('')}</ul>` : ''}
+  </search>`
+}
+
+export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocationSearch(config.geoapifyApiKey)) {
   const requireSession = async (request: Request) => currentSession(db, request)
 
   return new Elysia({ name: 'operator-dashboard' })
@@ -448,7 +473,25 @@ export function dashboard(db: SQL, config: Config) {
       const listing = await loadListing(db, session.operatorId, params.id)
       if (!listing) return shell(session, { title: 'Listing unavailable', active: 'listings', status: 404,
         content: errorPanel('This listing is not available to your operator.', '/listings') })
-      return shell(session, { title: listing.title, active: 'listings', content: listingForm(listing, session) })
+      const lookupParams = new URL(request.url).searchParams
+      const lookup = searchPlaces && can(session, 'listing.edit') ? await (async () => {
+        const query = (lookupParams.get('place') ?? '').trim().slice(0, 200)
+        const selected = submittedPoint(lookupParams.get('label') ?? '', lookupParams.get('lat') ?? '', lookupParams.get('lon') ?? '')
+        let results: PlacePoint[] = []
+        let notice: string | undefined
+        if (query) {
+          try {
+            results = await searchPlaces(query)
+            if (!results.length) notice = 'No matching places. Try another address or enter coordinates.'
+          } catch {
+            notice = 'Place lookup is temporarily unavailable. You can enter coordinates.'
+          }
+        }
+        if (selected) notice = 'Review the public coordinates and precision, then save the listing.'
+        return { query, results, selected, notice }
+      })() : undefined
+      return shell(session, { title: listing.title, active: 'listings',
+        content: listingForm(listing, session, lookup ? { lookup } : {}) })
     })
     .post('/listings/:id', async ({ params, request }) => {
       const session = await requireSession(request)
