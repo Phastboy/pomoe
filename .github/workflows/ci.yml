@@ -1,0 +1,61 @@
+name: Venues and Stays CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: venues-and-stays-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Typecheck, migrate, seed and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: venues_ci
+          POSTGRES_PASSWORD: venues_ci
+          POSTGRES_DB: venues_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U venues_ci -d venues_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.5'
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - name: Install dbmate
+        run: |
+          install -d "$GITHUB_WORKSPACE/node_modules/.cache/venues-ci/bin"
+          cd "$GITHUB_WORKSPACE/node_modules/.cache/venues-ci/bin"
+          curl --fail --silent --show-error --location \
+            https://github.com/amacneil/dbmate/releases/download/v2.38.2/dbmate-linux-amd64 \
+            --output dbmate
+          echo '4c6059e4e52558605d39e8c8075f3b15f96cac293043c0c71bb464d8950f235c  dbmate' | sha256sum --check
+          chmod +x dbmate
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Migrate and seed PostgreSQL, then run the suite
+        env:
+          DATABASE_URL: postgres://venues_ci:venues_ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/venues_ci?sslmode=disable
+        run: |
+          dbmate --url "$DATABASE_URL" --migrations-dir db/migrations --no-dump-schema up
+          bun --no-env-file scripts/seed.ts
+          VENUES_TEST_DATABASE_URL="$DATABASE_URL" bun --no-env-file test ./test/
+      - run: bun run build
