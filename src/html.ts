@@ -19,7 +19,7 @@ export function formatDate(value: string | Date, timeZone = 'UTC') {
 export type PageOptions = {
   title: string
   content: string
-  active?: 'today' | 'calendar' | 'listings' | 'bookings' | 'team' | 'audit' | 'none'
+  active?: 'today' | 'calendar' | 'listings' | 'events' | 'bookings' | 'team' | 'audit' | 'none'
   staffName?: string
   operatorName?: string
   role?: string
@@ -42,6 +42,7 @@ export function documentPage(options: PageOptions) {
       ${navItem(options.active, 'today', '/', 'Today')}
       ${navItem(options.active, 'calendar', '/calendar', 'Calendar')}
       ${navItem(options.active, 'listings', '/listings', 'Listings')}
+      ${navItem(options.active, 'events', '/events', 'Events')}
       ${navItem(options.active, 'bookings', '/bookings', 'Bookings')}
       ${navItem(options.active, 'team', '/team', 'Team')}
       ${navItem(options.active, 'audit', '/audit', 'Audit')}

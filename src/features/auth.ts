@@ -61,10 +61,10 @@ export async function currentSession(db: SQL, request: Request): Promise<Session
 
 export const capabilities = {
   owner: ['team.manage', 'listing.publish', 'listing.edit', 'availability.edit', 'booking.read',
-    'booking.arrival', 'booking.cancel', 'audit.read'] as const,
+    'booking.arrival', 'booking.cancel', 'audit.read', 'event.edit', 'event.publish', 'event.admit'] as const,
   manager: ['listing.edit', 'availability.edit', 'booking.read', 'booking.arrival', 'booking.cancel',
-    'audit.read'] as const,
-  front_desk: ['booking.read', 'booking.arrival'] as const,
+    'audit.read', 'event.edit', 'event.admit'] as const,
+  front_desk: ['booking.read', 'booking.arrival', 'event.admit'] as const,
 }
 
 export type Capability = (typeof capabilities)[Role][number]

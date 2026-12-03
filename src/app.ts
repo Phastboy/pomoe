@@ -4,6 +4,7 @@ import type { Config } from './config'
 import { staticAssets } from './assets'
 import { authRoutes } from './features/auth'
 import { bookingApi, simulatedProvider } from './features/booking'
+import { events } from './features/events'
 import { dashboard } from './features/dashboard'
 
 /**
@@ -17,4 +18,5 @@ export function createApp(db: SQL, config: Config) {
     .use(simulatedProvider(db))
     .use(authRoutes(db, config))
     .use(dashboard(db, config))
+    .use(events(db))
 }

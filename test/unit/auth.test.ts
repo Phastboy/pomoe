@@ -21,7 +21,7 @@ test('server capabilities keep owner, manager and front desk bounded', () => {
   expect(capabilities.manager).toContain('booking.cancel')
   expect(capabilities.manager).not.toContain('team.manage')
   expect(capabilities.manager).not.toContain('listing.publish')
-  expect(capabilities.front_desk).toEqual(['booking.read', 'booking.arrival'])
+  expect(capabilities.front_desk).toEqual(['booking.read', 'booking.arrival', 'event.admit'])
   expect(can(session, 'team.manage')).toBe(true)
   expect(can({ ...session, role: 'manager' }, 'booking.cancel')).toBe(true)
   expect(can({ ...session, role: 'manager' }, 'team.manage')).toBe(false)

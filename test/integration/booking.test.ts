@@ -632,3 +632,63 @@ test.skipIf(!databaseUrl)('overlapping operator blocks are rejected and discover
     headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: manager.cookie },
   })
 })
+
+test.skipIf(!databaseUrl)('operators can draft an event with a cap and only approved owners can publish it', async () => {
+  const owner = await signIn('owner@lagos-terrace.test')
+  const manager = await signIn('manager@lagos-terrace.test')
+  const otherOwner = await signIn('owner@kensington-mews.test')
+  const frontDesk = await signIn('frontdesk@lagos-terrace.test')
+  const unapprovedOwner = await signIn('owner@unapproved-arena.test')
+  const formValues = {
+    title: 'Pilot general admission',
+    description: 'One independent event session.',
+    location: 'Victoria Island, Lagos',
+    timeZone: 'Africa/Lagos',
+    startDate: '2035-03-02',
+    startTime: '17:00',
+    endDate: '2035-03-02',
+    endTime: '19:00',
+    capacity: '8',
+    price: '2500.50',
+  }
+  const save = (cookie: string, token: string, values = formValues) => call('/events', {
+    ...form({ ...values, _csrf: token }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie },
+  })
+  const managerCsrf = await csrf(manager.cookie, '/events/new')
+  expect(await (await call('/events/new', { headers: { cookie: manager.cookie } })).text())
+    .toContain('Maximum attendees')
+  expect((await save(manager.cookie, 'forged')).status).toBe(403)
+  expect((await save(manager.cookie, managerCsrf, { ...formValues, capacity: '0' })).status).toBe(422)
+  const invalid = await save(manager.cookie, managerCsrf, { ...formValues, capacity: '' })
+  expect(invalid.status).toBe(422)
+  expect(await invalid.text()).toContain('whole capacity from 1 to 10,000')
+  expect((await save(frontDesk.cookie, 'unused')).status).toBe(403)
+  expect(unapprovedOwner.response.status).toBe(403)
+
+  const drafted = await save(manager.cookie, managerCsrf)
+  expect(drafted.status).toBe(303)
+  const path = drafted.headers.get('location')!
+  const id = path.split('/').at(-1)!
+  const catalogPath = '/api/v1/catalog/events/' + id
+  expect((await call(catalogPath)).status).toBe(404)
+  expect((await call(path, { headers: { cookie: otherOwner.cookie } })).status).toBe(404)
+  expect(await (await call(path, { headers: { cookie: frontDesk.cookie } })).text()).toContain('Maximum attendees 8')
+
+  async function publish(cookie: string) {
+    return call(path + '/publish', {
+      ...form({ _csrf: await csrf(cookie, '/events') }),
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie },
+    })
+  }
+
+  expect((await publish(manager.cookie)).status).toBe(403)
+  expect((await publish(otherOwner.cookie)).status).toBe(404)
+  expect((await publish(owner.cookie)).status).toBe(303)
+  expect((await body(await call(catalogPath))).event).toMatchObject({
+    id, title: formValues.title, capacity: 8, priceMinor: 250050,
+    startsAt: '2035-03-02T16:00:00.000Z', operatorName: 'Lagos Terrace Collection',
+  })
+  const catalog = await body(await call('/api/v1/catalog/events'))
+  expect(catalog.events.map((item: Json) => item.id)).toContain(id)
+})
