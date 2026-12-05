@@ -847,6 +847,9 @@ test.skipIf(!databaseUrl)('a paid event order issues exactly one ticket and repl
   const conflict = await postJson(path, { ...input, proof: proof() })
   expect(conflict.status).toBe(409)
   expect((await body(conflict)).error.code).toBe('ORDER_CONFLICT')
+  const duplicateBuyer = await postJson(path, eventOrderInput(input.buyerRef))
+  expect(duplicateBuyer.status).toBe(409)
+  expect((await body(duplicateBuyer)).error.code).toBe('BUYER_ALREADY_ALLOCATED')
 
   const impostor = await eventOrderStatus(order.id, proof())
   expect(impostor.response.status).toBe(404)

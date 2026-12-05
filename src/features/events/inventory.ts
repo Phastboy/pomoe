@@ -93,6 +93,8 @@ async function ticketFor(tx: SQL, orderId: string): Promise<Ticket | undefined> 
 }
 
 async function syncOrder(tx: SQL, order: Order, config: Config) {
+  // Allocation and issuance serialize on the same event, including at expiry.
+  await tx`SELECT id FROM event_session WHERE id = ${order.event_id}::uuid FOR UPDATE`
   const [attempt] = await tx<Attempt[]>`
     SELECT * FROM event_payment_attempt WHERE order_id = ${order.id}::uuid FOR UPDATE
   `
@@ -101,7 +103,9 @@ async function syncOrder(tx: SQL, order: Order, config: Config) {
     await tx`UPDATE event_payment_attempt SET verified_at = COALESCE(verified_at, now())
       WHERE id = ${attempt.id}::uuid`
     if (!ticket) {
-      if (order.state === 'held' && order.hold_expires_at.getTime() > Date.now()) {
+      const [deadline] = await tx<{ active: boolean }[]>`
+        SELECT ${order.hold_expires_at}::timestamptz > clock_timestamp() AS active`
+      if (order.state === 'held' && deadline?.active) {
         const ticketCode = 'TKT-' + randomUUID().replaceAll('-', '').slice(0, 12).toUpperCase()
         const [issued] = await tx<Ticket[]>`
           INSERT INTO event_ticket (order_id, event_id, attendee_ref, ticket_code)
@@ -226,10 +230,14 @@ export function eventInventory(db: SQL, config: Config) {
         if (!event?.available) throw new ApiError(404, 'EVENT_NOT_FOUND', 'Event unavailable.')
         if (event.price_minor !== amount)
           throw new ApiError(409, 'PRICE_CHANGED', 'The ticket price changed. Review the current price.')
-        const [inventory] = await tx<{ allocated: number }[]>`
-          SELECT count(*)::int AS allocated FROM event_ticket_order WHERE event_id = ${event.id}::uuid
-            AND (state = 'issued' OR (state = 'held' AND hold_expires_at > now()))
+        const [inventory] = await tx<{ allocated: number; buyer_allocated: boolean }[]>`
+          WITH cutoff AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
+          SELECT count(*)::int AS allocated, COALESCE(bool_or(buyer_ref = ${buyer}), false) AS buyer_allocated
+          FROM event_ticket_order CROSS JOIN cutoff WHERE event_id = ${event.id}::uuid
+            AND (state = 'issued' OR (state = 'held' AND hold_expires_at > cutoff.checked_at))
         `
+        if (inventory!.buyer_allocated)
+          throw new ApiError(409, 'BUYER_ALREADY_ALLOCATED', 'You already have a hold or ticket for this event. Open it in Haven Bookings.')
         if (inventory!.allocated >= event.capacity) throw new ApiError(409, 'SOLD_OUT', 'All spots are currently allocated.')
         const id = randomUUID()
         const reference = 'EV-' + id.replaceAll('-', '').slice(0, 10).toUpperCase()
@@ -237,7 +245,7 @@ export function eventInventory(db: SQL, config: Config) {
           INSERT INTO event_ticket_order (id, reference, event_id, buyer_ref, idempotency_key, proof_hash,
             amount_minor, hold_expires_at)
           VALUES (${id}::uuid, ${reference}, ${event.id}::uuid, ${buyer}, ${key}, ${hash}, ${event.price_minor},
-            least(${event.starts_at}, now() + ${config.holdMinutes} * interval '1 minute'))
+            least(${event.starts_at}, clock_timestamp() + ${config.holdMinutes} * interval '1 minute'))
           ON CONFLICT (buyer_ref, idempotency_key) DO NOTHING RETURNING *
         `
         if (!held) {
