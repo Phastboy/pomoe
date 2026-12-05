@@ -166,8 +166,14 @@ async function syncOrder(tx: SQL, order: Order, config: Config) {
   }
 }
 
+function returnToHaven(returnUrl: string, orderId: string) {
+  const url = new URL(returnUrl)
+  url.searchParams.set('booking', orderId)
+  return `<p><a class="button secondary" href="${escape(url.href)}">Return to Haven</a></p>`
+}
+
 function eventPaymentPage(row: PaymentRow, token: string, message = '', status = 200) {
-  if (row.publication_state === 'cancelled') return cancelledPaymentPage()
+  if (row.publication_state === 'cancelled') return cancelledPaymentPage(row.event_return_url, row.order_id)
   return page({
     title: 'Simulated event payment',
     active: 'none',
@@ -186,14 +192,16 @@ function eventPaymentPage(row: PaymentRow, token: string, message = '', status =
       </form>` : `<div class="alert ${row.state === 'paid' ? 'alert-success' : 'alert-error'}">
         <p>Payment ${escape(row.state)}.</p>
       </div>`}
-      <p><a class="button secondary" href="${escape(row.event_return_url)}?booking=${encodeURIComponent(row.order_id)}">Return to Haven</a></p>
+      ${returnToHaven(row.event_return_url, row.order_id)}
     </section>`,
   }, status)
 }
 
-function cancelledPaymentPage() {
+function cancelledPaymentPage(returnUrl: string, orderId: string) {
   return page({ title: 'Event cancelled', active: 'none', noindex: true,
-    content: '<section class="panel narrow"><h1>Event cancelled</h1><p>Open your booking in Haven for the latest refund status.</p></section>' }, 409)
+    content: `<section class="panel narrow"><h1>Event cancelled</h1>
+      <p>Open your booking in Haven for the latest refund status.</p>
+      ${returnToHaven(returnUrl, orderId)}</section>` }, 409)
 }
 
 async function loadPayment(db: SQL, id: string, config: Config): Promise<PaymentRow | undefined> {
@@ -223,22 +231,22 @@ export function eventInventory(db: SQL, config: Config) {
         throw new ApiError(422, 'INVALID_ORDER', 'A booking proof and an accepted ticket price are required.')
       const hash = hashToken(proof)
 
-      async function retry(tx: SQL, order: Order) {
+      async function retry(tx: SQL, order: Order, cancelled: boolean) {
         if (order.event_id !== params.eventId.toLowerCase() || order.amount_minor !== amount || order.proof_hash !== hash)
           throw new ApiError(409, 'ORDER_CONFLICT', 'This request key is already bound to another order.')
         const [attempt] = await tx<Attempt[]>`
           SELECT * FROM event_payment_attempt WHERE order_id = ${order.id}::uuid
         `
         return json({
-          order: receipt(order),
+          order: receipt(cancelled ? { ...order, state: 'cancelled', payment_state: attempt?.state ?? order.payment_state } : order),
           payment: attempt ? paymentPayload(attempt, config) : null,
-          ...(order.payment_url ? { paymentUrl: order.payment_url } : {}),
+          ...(!cancelled && order.payment_url ? { paymentUrl: order.payment_url } : {}),
         })
       }
 
       return db.begin(async tx => {
-        const [event] = await tx<{ id: string; capacity: number; price_minor: number; available: boolean; starts_at: Date }[]>`
-          SELECT e.id, e.capacity, e.price_minor, e.starts_at,
+        const [event] = await tx<{ id: string; capacity: number; price_minor: number; available: boolean; starts_at: Date; cancelled: boolean }[]>`
+          SELECT e.id, e.capacity, e.price_minor, e.starts_at, e.publication_state = 'cancelled' AS cancelled,
             (o.approved AND e.publication_state = 'published' AND e.starts_at > now()) AS available
           FROM event_session e JOIN operator o ON o.id = e.operator_id
           WHERE e.id = ${params.eventId}::uuid FOR UPDATE OF e
@@ -246,7 +254,7 @@ export function eventInventory(db: SQL, config: Config) {
         const [prior] = await tx<Order[]>`
           SELECT * FROM event_ticket_order WHERE buyer_ref = ${buyer} AND idempotency_key = ${key}
         `
-        if (prior) return retry(tx, prior)
+        if (prior) return retry(tx, prior, event?.cancelled ?? false)
         if (!event?.available) throw new ApiError(404, 'EVENT_NOT_FOUND', 'Event unavailable.')
         if (event.price_minor !== amount)
           throw new ApiError(409, 'PRICE_CHANGED', 'The ticket price changed. Review the current price.')
@@ -272,7 +280,7 @@ export function eventInventory(db: SQL, config: Config) {
           const [existing] = await tx<Order[]>`
             SELECT * FROM event_ticket_order WHERE buyer_ref = ${buyer} AND idempotency_key = ${key}
           `
-          return retry(tx, existing!)
+          return retry(tx, existing!, event.cancelled)
         }
         const attemptId = randomUUID()
         const providerToken = randomToken()
@@ -346,13 +354,13 @@ export function eventInventory(db: SQL, config: Config) {
         return page({ title: 'Payment unavailable', active: 'none', noindex: true,
           content: '<section class="panel narrow"><h1>Payment unavailable</h1><p>Return to Haven and open the original booking.</p></section>' }, 404)
       return db.begin(async tx => {
-        const [event] = await tx<{ publication_state: string }[]>`
-          SELECT e.publication_state FROM event_session e
+        const [event] = await tx<{ publication_state: string; order_id: string }[]>`
+          SELECT e.publication_state, o.id AS order_id FROM event_session e
           JOIN event_ticket_order o ON o.event_id = e.id
           JOIN event_payment_attempt a ON a.order_id = o.id
           WHERE a.id = ${params.id}::uuid AND a.provider_token_hash = ${hashToken(token)}
           FOR UPDATE OF e`
-        if (event?.publication_state === 'cancelled') return cancelledPaymentPage()
+        if (event?.publication_state === 'cancelled') return cancelledPaymentPage(config.eventReturnUrl, event.order_id)
         const [attempt] = await tx<Attempt[]>`
           SELECT * FROM event_payment_attempt WHERE id = ${params.id}::uuid FOR UPDATE
         `

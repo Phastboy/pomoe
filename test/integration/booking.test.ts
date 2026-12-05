@@ -1044,7 +1044,18 @@ test.skipIf(!databaseUrl)('event cancellation stops sales and admission and refu
   expect((await call(`/api/v1/catalog/events/${eventA}`)).status).toBe(404)
   expect((await postJson(orderPath, eventOrderInput())).status).toBe(404)
   expect((await call(eventPath + '/admission', { headers: { cookie: frontDesk.cookie } })).status).toBe(404)
-  expect((await payEventProvider(unpaid.paymentUrl)).status).toBe(409)
+  for (const booking of [paid, unpaid]) {
+    const replay = await postJson(orderPath, booking.input)
+    expect(replay.status).toBe(200)
+    const payload = await body(replay)
+    expect(payload.order).toMatchObject({ id: booking.order.id, state: 'cancelled' })
+    expect(payload).not.toHaveProperty('paymentUrl')
+  }
+  const returnLink = `href="${config.eventReturnUrl}?booking=${unpaid.order.id}"`
+  for (const response of [await call(eventPaymentParts(unpaid.paymentUrl).path), await payEventProvider(unpaid.paymentUrl)]) {
+    expect(response.status).toBe(409)
+    expect(await response.text()).toContain(returnLink)
+  }
   const unpaidStatus = await eventOrderStatus(unpaid.order.id, unpaid.input.proof)
   expect(unpaidStatus.payload).toMatchObject({ order: { state: 'cancelled' }, ticket: null, refund: null })
   const readPaid = async () => (await eventOrderStatus(paid.order.id, paid.input.proof)).payload
