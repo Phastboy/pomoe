@@ -43,7 +43,7 @@ type Ticket = {
   issued_at: Date
 }
 
-type PaymentRow = Attempt & { event_title: string; order_reference: string; event_return_url: string }
+type PaymentRow = Attempt & { event_title: string; order_reference: string; event_return_url: string; publication_state: string }
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const proofPattern = /^[A-Za-z0-9_-]{43,128}$/
@@ -94,10 +94,22 @@ async function ticketFor(tx: SQL, orderId: string): Promise<Ticket | undefined> 
 
 async function syncOrder(tx: SQL, order: Order, config: Config) {
   // Allocation and issuance serialize on the same event, including at expiry.
-  await tx`SELECT id FROM event_session WHERE id = ${order.event_id}::uuid FOR UPDATE`
+  const [event] = await tx<{ publication_state: string; cancellation_reason: string | null }[]>`
+    SELECT publication_state, cancellation_reason FROM event_session WHERE id = ${order.event_id}::uuid FOR UPDATE`
   const [attempt] = await tx<Attempt[]>`
     SELECT * FROM event_payment_attempt WHERE order_id = ${order.id}::uuid FOR UPDATE
   `
+  if (event?.publication_state === 'cancelled') {
+    const [refund] = await tx<{ state: string; amount_minor: number }[]>`
+      SELECT state, amount_minor FROM event_refund WHERE order_id = ${order.id}::uuid`
+    return {
+      order: receipt({ ...order, state: 'cancelled', payment_state: attempt?.state ?? order.payment_state }),
+      payment: attempt ? paymentPayload(attempt, config) : null,
+      ticket: null,
+      cancellationReason: event.cancellation_reason,
+      refund: refund ? { state: refund.state, amountMinor: refund.amount_minor } : null,
+    }
+  }
   let ticket = await ticketFor(tx, order.id)
   if (attempt?.state === 'paid') {
     await tx`UPDATE event_payment_attempt SET verified_at = COALESCE(verified_at, now())
@@ -114,6 +126,8 @@ async function syncOrder(tx: SQL, order: Order, config: Config) {
         `
         ticket = issued ?? await ticketFor(tx, order.id)
         if (ticket) {
+          await tx`UPDATE event_payment_attempt SET simulated_payout_at = COALESCE(simulated_payout_at, now())
+            WHERE id = ${attempt.id}::uuid`
           await tx`UPDATE event_ticket_order SET state = 'issued', payment_state = 'paid',
             confirmed_at = COALESCE(confirmed_at, now()), updated_at = now()
             WHERE id = ${order.id}::uuid`
@@ -153,6 +167,7 @@ async function syncOrder(tx: SQL, order: Order, config: Config) {
 }
 
 function eventPaymentPage(row: PaymentRow, token: string, message = '', status = 200) {
+  if (row.publication_state === 'cancelled') return cancelledPaymentPage()
   return page({
     title: 'Simulated event payment',
     active: 'none',
@@ -176,9 +191,14 @@ function eventPaymentPage(row: PaymentRow, token: string, message = '', status =
   }, status)
 }
 
+function cancelledPaymentPage() {
+  return page({ title: 'Event cancelled', active: 'none', noindex: true,
+    content: '<section class="panel narrow"><h1>Event cancelled</h1><p>Open your booking in Haven for the latest refund status.</p></section>' }, 409)
+}
+
 async function loadPayment(db: SQL, id: string, config: Config): Promise<PaymentRow | undefined> {
   const [row] = await db<PaymentRow[]>`
-    SELECT a.*, e.title AS event_title, o.reference AS order_reference,
+    SELECT a.*, e.title AS event_title, e.publication_state, o.reference AS order_reference,
       ${config.eventReturnUrl} AS event_return_url
     FROM event_payment_attempt a
     JOIN event_ticket_order o ON o.id = a.order_id
@@ -284,7 +304,7 @@ export function eventInventory(db: SQL, config: Config) {
       return db.begin(async tx => {
         const [order] = await tx<Order[]>`
           SELECT * FROM event_ticket_order WHERE id = ${params.id}::uuid AND proof_hash = ${hashToken(proof)}
-          FOR UPDATE
+          FOR NO KEY UPDATE
         `
         if (!order) throw new ApiError(404, 'ORDER_NOT_FOUND', 'Event order unavailable.')
         return json(await syncOrder(tx, order, config))
@@ -298,11 +318,11 @@ export function eventInventory(db: SQL, config: Config) {
       return db.begin(async tx => {
         const [order] = await tx<Order[]>`
           SELECT * FROM event_ticket_order WHERE id = ${params.id}::uuid AND proof_hash = ${hashToken(proof)}
-          FOR UPDATE
+          FOR NO KEY UPDATE
         `
         if (!order) throw new ApiError(404, 'ORDER_NOT_FOUND', 'Event order unavailable.')
         const result = await syncOrder(tx, order, config)
-        if (!result.ticket && result.order.state !== 'reconciliation')
+        if (!result.ticket && result.order.state !== 'reconciliation' && result.order.state !== 'cancelled')
           throw new ApiError(409, 'PAYMENT_NOT_VERIFIED', 'The test payment has not been verified yet.')
         return json(result)
       })
@@ -326,6 +346,13 @@ export function eventInventory(db: SQL, config: Config) {
         return page({ title: 'Payment unavailable', active: 'none', noindex: true,
           content: '<section class="panel narrow"><h1>Payment unavailable</h1><p>Return to Haven and open the original booking.</p></section>' }, 404)
       return db.begin(async tx => {
+        const [event] = await tx<{ publication_state: string }[]>`
+          SELECT e.publication_state FROM event_session e
+          JOIN event_ticket_order o ON o.event_id = e.id
+          JOIN event_payment_attempt a ON a.order_id = o.id
+          WHERE a.id = ${params.id}::uuid AND a.provider_token_hash = ${hashToken(token)}
+          FOR UPDATE OF e`
+        if (event?.publication_state === 'cancelled') return cancelledPaymentPage()
         const [attempt] = await tx<Attempt[]>`
           SELECT * FROM event_payment_attempt WHERE id = ${params.id}::uuid FOR UPDATE
         `

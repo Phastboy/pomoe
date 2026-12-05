@@ -1009,3 +1009,59 @@ test.skipIf(!databaseUrl)('staff can inspect a paid ticket without using it and 
     SELECT actor_role FROM audit_event WHERE target_id = ${ticket.id}::uuid AND action = 'event.ticket_admitted'`
   expect(audit).toEqual([{ actor_role: 'front_desk' }])
 })
+
+test.skipIf(!databaseUrl)('event cancellation stops sales and admission and refunds each paid order once after payout', async () => {
+  const orderPath = `/api/v1/haven/sandbox/events/${eventA}/orders`
+  const openOrder = async () => {
+    const input = eventOrderInput()
+    const response = await postJson(orderPath, input)
+    expect(response.status).toBe(201)
+    const payload = await body(response) as { order: { id: string }; paymentUrl: string }
+    return { input, ...payload }
+  }
+  const paid = await openOrder()
+  const unpaid = await openOrder()
+  expect((await payEventProvider(paid.paymentUrl)).status).toBe(200)
+  const issued = await eventOrderConfirm(paid.order.id, paid.input.proof)
+  expect(issued.response.status).toBe(200)
+  const [before] = await db`SELECT simulated_payout_at FROM event_payment_attempt WHERE order_id = ${paid.order.id}::uuid`
+  expect(before.simulated_payout_at).toBeInstanceOf(Date)
+  const manager = await signIn('manager@lagos-terrace.test')
+  const frontDesk = await signIn('frontdesk@lagos-terrace.test')
+  const other = await signIn('owner@kensington-mews.test')
+  const eventPath = `/events/${eventA}`
+  const managerCsrf = await csrf(manager.cookie, eventPath)
+  const deskCsrf = await csrf(frontDesk.cookie, eventPath)
+  const submit = (action: string, cookie = manager.cookie, token = managerCsrf) => call(eventPath + '/management/' + action, {
+    ...form({ _csrf: token, reason: 'The event cannot go ahead.' }),
+    headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' },
+  })
+  expect((await submit('cancel', frontDesk.cookie, deskCsrf)).status).toBe(403)
+  expect((await submit('cancel', other.cookie, await csrf(other.cookie, '/events'))).status).toBe(404)
+  expect((await submit('cancel', manager.cookie, 'invalid')).status).toBe(403)
+  const cancelled = await Promise.all([submit('cancel'), submit('cancel')])
+  expect(cancelled.map(response => response.status)).toEqual([303, 303])
+  expect((await call(`/api/v1/catalog/events/${eventA}`)).status).toBe(404)
+  expect((await postJson(orderPath, eventOrderInput())).status).toBe(404)
+  expect((await call(eventPath + '/admission', { headers: { cookie: frontDesk.cookie } })).status).toBe(404)
+  expect((await payEventProvider(unpaid.paymentUrl)).status).toBe(409)
+  const unpaidStatus = await eventOrderStatus(unpaid.order.id, unpaid.input.proof)
+  expect(unpaidStatus.payload).toMatchObject({ order: { state: 'cancelled' }, ticket: null, refund: null })
+  const readPaid = async () => (await eventOrderStatus(paid.order.id, paid.input.proof)).payload
+  expect(await readPaid()).toMatchObject({
+    order: { state: 'cancelled', paymentState: 'paid' }, ticket: null,
+    cancellationReason: 'The event cannot go ahead.', refund: { state: 'pending', amountMinor: 250_050 },
+  })
+  expect((await submit('fail')).status).toBe(303)
+  expect((await readPaid()).refund.state).toBe('failed')
+  expect((await submit('retry')).status).toBe(303)
+  expect((await readPaid()).refund.state).toBe('pending')
+  const processed = await Promise.all([submit('process'), submit('process')])
+  expect(processed.map(response => response.status)).toEqual([303, 303])
+  expect((await readPaid()).refund.state).toBe('processed')
+  expect((await submit('fail')).status).toBe(303)
+  expect((await readPaid()).refund.state).toBe('processed')
+  expect(await db`SELECT order_id FROM event_refund WHERE order_id = ${paid.order.id}::uuid`).toHaveLength(1)
+  const [after] = await db`SELECT simulated_payout_at FROM event_payment_attempt WHERE order_id = ${paid.order.id}::uuid`
+  expect(after.simulated_payout_at).toEqual(before.simulated_payout_at)
+})

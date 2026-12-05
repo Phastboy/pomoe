@@ -15,6 +15,7 @@ type EventSession = {
   capacity: number
   price_minor: number
   publication_state: 'draft' | 'published' | 'cancelled'
+  cancellation_reason: string | null
 }
 
 type PublicEvent = EventSession & { operator_name: string }
@@ -73,7 +74,7 @@ function admissionPage(session: Session, eventId: string, outcome?: { message: s
   </section>`, status)
 }
 
-async function findAdmissionTicket(db: SQL, session: Session, eventId: string, code: string, lock = false) {
+async function findAdmissionTicket(db: SQL, session: Session, eventId: string, code: string) {
   const [ticket] = await db<AdmissionTicket[]>`
     SELECT t.id, a.admitted_at FROM event_ticket t
     JOIN event_session e ON e.id = t.event_id
@@ -82,8 +83,7 @@ async function findAdmissionTicket(db: SQL, session: Session, eventId: string, c
     LEFT JOIN event_ticket_admission a ON a.ticket_id = t.id
     WHERE e.id = ${eventId}::uuid AND e.operator_id = ${session.operatorId}::uuid AND op.approved
       AND e.publication_state = 'published' AND o.state = 'issued'
-      AND o.payment_state = 'paid' AND t.ticket_code = ${code}
-    ${lock ? db`FOR UPDATE OF o` : db``}`
+      AND o.payment_state = 'paid' AND t.ticket_code = ${code}`
   return ticket
 }
 
@@ -139,7 +139,8 @@ export function events(db: SQL) {
     }
 
     const result = await db.begin(async tx => {
-      const ticket = await findAdmissionTicket(tx, session, eventId, code, true)
+      await tx`SELECT id FROM event_session WHERE id = ${eventId}::uuid FOR UPDATE`
+      const ticket = await findAdmissionTicket(tx, session, eventId, code)
       if (!ticket) return unavailable
       const [admitted] = await tx`
         INSERT INTO event_ticket_admission (ticket_id) VALUES (${ticket.id}::uuid)
@@ -151,6 +152,54 @@ export function events(db: SQL) {
       return { status: 200, message: 'Guest admitted.' }
     })
     return admissionPage(session, eventId, result)
+  }
+
+  async function manageCancellation(request: Request, eventId: string, action: string) {
+    const session = await currentSession(db, request)
+    if (!session) return redirect('/sign-in')
+    if (!can(session, 'event.cancel')) return forbidden()
+    const form = await readForm(request).catch(() => null)
+    if (!form || !await verifyCsrf(session, form)) return forbidden('Request denied')
+    const unavailable = () => workspace(session, 'Event unavailable', '<h1>Event unavailable</h1>', 404)
+    if (!uuidPattern.test(eventId)) return unavailable()
+    const reason = form.reason?.trim() ?? ''
+    const refundTransitions = {
+      process: ['pending', 'processed'], fail: ['pending', 'failed'], retry: ['failed', 'pending'],
+    } as const
+    const transition = Object.hasOwn(refundTransitions, action) ? refundTransitions[action as keyof typeof refundTransitions] : undefined
+    if (action !== 'cancel' && !transition) return unavailable()
+    return db.begin(async tx => {
+      const [event] = await tx<EventSession[]>`
+        SELECT e.* FROM event_session e JOIN operator o ON o.id = e.operator_id
+        WHERE e.id = ${eventId}::uuid AND e.operator_id = ${session.operatorId}::uuid AND o.approved
+        FOR UPDATE OF e`
+      if (!event || event.publication_state === 'draft') return unavailable()
+      let affected: number
+      if (action === 'cancel') {
+        if (event.publication_state === 'cancelled') return redirect('/events/' + eventId)
+        if (reason.length === 0 || reason.length > 500)
+          return workspace(session, 'Cancellation reason required',
+            `<section class="panel narrow"><h1>Enter a cancellation reason</h1><p>Use 1 to 500 characters.</p><a href="/events/${eventId}">Back to event</a></section>`, 422)
+        await tx`UPDATE event_session SET publication_state = 'cancelled', cancellation_reason = ${reason}
+          WHERE id = ${eventId}::uuid`
+        affected = (await tx`INSERT INTO event_refund (order_id, payment_id, amount_minor)
+          SELECT o.id, a.id, a.amount_minor FROM event_ticket_order o
+          JOIN event_payment_attempt a ON a.order_id = o.id
+          WHERE o.event_id = ${eventId}::uuid AND a.state = 'paid' AND a.environment = 'test'
+          ON CONFLICT (order_id) DO NOTHING RETURNING order_id`).length
+      } else {
+        if (event.publication_state !== 'cancelled' || !transition) return unavailable()
+        affected = (await tx`UPDATE event_refund r SET state = ${transition[1]}, updated_at = now()
+          FROM event_ticket_order o WHERE o.id = r.order_id AND o.event_id = ${eventId}::uuid
+            AND r.state = ${transition[0]} RETURNING r.order_id`).length
+      }
+      if (action === 'cancel' || affected > 0)
+        await tx`INSERT INTO audit_event (operator_id, actor_staff_id, actor_role, action, target_type, target_id, reason, detail)
+          VALUES (${session.operatorId}::uuid, ${session.staffId}::uuid, ${session.role},
+            ${action === 'cancel' ? 'event.cancelled' : 'event.refund_' + action}, 'event_session', ${eventId}::uuid,
+            ${action === 'cancel' ? reason : null}, ${tx.json({ orders: affected })}::jsonb)`
+      return redirect('/events/' + eventId)
+    })
   }
 
   return new Elysia({ name: 'event-publishing' })
@@ -232,6 +281,11 @@ export function events(db: SQL) {
         SELECT * FROM event_session WHERE id = ${params.id}::uuid AND operator_id = ${session.operatorId}::uuid
       ` : []
       if (!event) return workspace(session, 'Event unavailable', '<h1>Event unavailable</h1>', 404)
+      const [refunds] = event.publication_state === 'cancelled' ? await db<{ pending: number; processed: number; failed: number }[]>`
+        SELECT count(*) FILTER (WHERE r.state = 'pending')::int AS pending,
+          count(*) FILTER (WHERE r.state = 'processed')::int AS processed,
+          count(*) FILTER (WHERE r.state = 'failed')::int AS failed
+        FROM event_refund r JOIN event_ticket_order o ON o.id = r.order_id WHERE o.event_id = ${event.id}::uuid` : []
       return workspace(session, event.title, `<section class="panel stack">
         <div><h1>${escape(event.title)}</h1>${badge(event.publication_state)}</div>
         <p>${escape(event.description)}</p>
@@ -244,6 +298,21 @@ export function events(db: SQL) {
             </form>` : ''}
         ${event.publication_state === 'published' && can(session, 'event.admit')
           ? `<a class="button primary" href="/events/${event.id}/admission">Event admission</a>` : ''}
+        ${event.publication_state === 'published' && can(session, 'event.cancel')
+          ? `<details><summary>Cancel event</summary><form method="post" action="/events/${event.id}/management/cancel" class="stack">
+              ${csrfInput(session)}<p>Cancellation ends sales and admission and starts a full test refund for each paid order.</p>
+              ${field({ name: 'reason', label: 'Cancellation reason', required: true })}
+              <button type="submit" class="button danger">Confirm event cancellation</button>
+            </form></details>` : ''}
+        ${refunds ? `<section class="stack">
+          <h2>Test refunds</h2><p>${escape(event.cancellation_reason ?? '')}</p>
+          <p>${refunds.pending} pending · ${refunds.processed} processed · ${refunds.failed} failed</p>
+          ${can(session, 'event.cancel') ? [
+            ...(refunds.pending > 0 ? [['process', 'Simulate refund success'], ['fail', 'Simulate refund failure']] : []),
+            ...(refunds.failed > 0 ? [['retry', 'Retry failed refunds']] : []),
+          ].map(([action, label]) => `<form method="post" action="/events/${event.id}/management/${action}">
+              ${csrfInput(session)}<button type="submit" class="button secondary">${label}</button></form>`).join('') : ''}
+        </section>` : ''}
         <a href="/events">Back to events</a>
       </section>`)
     })
@@ -271,4 +340,5 @@ export function events(db: SQL) {
     .get('/events/:id/admission', ({ request, params }) => admission(request, params.id, 'open'))
     .post('/events/:id/admission/inspect', ({ request, params }) => admission(request, params.id, 'inspect'))
     .post('/events/:id/admission/admit', ({ request, params }) => admission(request, params.id, 'admit'))
+    .post('/events/:id/management/:action', ({ request, params }) => manageCancellation(request, params.id, params.action))
 }
