@@ -8,6 +8,7 @@ export type Config = {
   publicUrl: string
   serviceToken: string
   returnUrl: string
+  eventReturnUrl: string
   holdMinutes: number
   quoteMinutes: number
   seedPassword: string
@@ -72,6 +73,8 @@ export function loadConfig(source: EnvSource = Bun.env): Config {
     serviceToken: readToken(required(source, 'SERVICE_TOKEN')),
     returnUrl: readUrl(required(source, 'HAVEN_SANDBOX_RETURN_URL',
       'http://localhost:3101/venues/checkout'), 'HAVEN_SANDBOX_RETURN_URL'),
+    eventReturnUrl: readUrl(required(source, 'HAVEN_EVENT_RETURN_URL',
+      'http://localhost:3101/events/checkout'), 'HAVEN_EVENT_RETURN_URL'),
     holdMinutes: readMinutes(source.HOLD_MINUTES, 15, 'HOLD_MINUTES'),
     quoteMinutes: readMinutes(source.QUOTE_MINUTES, 10, 'QUOTE_MINUTES'),
     seedPassword: source.SEED_PASSWORD || 'haven-demo-password',

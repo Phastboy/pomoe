@@ -14,6 +14,9 @@ const stayA = '0a200000-0000-4000-8000-000000000002'
 const draftA = '0a200000-0000-4000-8000-000000000003'
 const venueB = '0b200000-0000-4000-8000-000000000001'
 const stayB = '0b200000-0000-4000-8000-000000000002'
+const eventA = '0a600000-0000-4000-8000-000000000001'
+const draftEventA = '0a600000-0000-4000-8000-000000000002'
+const eventC = '0c600000-0000-4000-8000-000000000001'
 
 const db = new SQL(databaseUrl ?? 'postgresql://unused@127.0.0.1:1/unused', { max: 10 })
 const config = loadConfig({
@@ -83,6 +86,47 @@ async function payProvider(paymentUrl: string, action: 'pay' | 'fail' = 'pay') {
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ token: parts.token, action }).toString(),
   })
+}
+
+function eventPaymentParts(paymentUrl: string) {
+  const url = new URL(paymentUrl)
+  return {
+    id: url.pathname.split('/').pop()!,
+    token: url.searchParams.get('token')!,
+    path: url.pathname + url.search,
+  }
+}
+
+async function payEventProvider(paymentUrl: string, action: 'pay' | 'fail' = 'pay') {
+  const parts = eventPaymentParts(paymentUrl)
+  return call(`/sandbox/event-pay/${parts.id}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token: parts.token, action }).toString(),
+  })
+}
+
+async function eventOrderStatus(orderId: string, orderProof: string) {
+  const response = await call(`/api/v1/haven/sandbox/event-orders/${orderId}`, {
+    headers: service({ 'x-event-order-proof': orderProof }),
+  })
+  return { response, payload: await body(response) }
+}
+
+async function eventOrderConfirm(orderId: string, orderProof: string) {
+  const response = await call(`/api/v1/haven/sandbox/event-orders/${orderId}/confirm`, {
+    method: 'POST', headers: service({ 'x-event-order-proof': orderProof }),
+  })
+  return { response, payload: await body(response) }
+}
+
+function eventOrderInput(buyerRef = 'haven-buyer-' + crypto.randomUUID()) {
+  return {
+    buyerRef,
+    idempotencyKey: crypto.randomUUID(),
+    proof: proof(),
+    amountMinor: 250_050,
+  }
 }
 
 async function status(reservationId: string, reservationProof: string) {
@@ -155,6 +199,17 @@ test.skipIf(!databaseUrl)('health, service authentication and catalog isolation 
   expect((await call('/api/v1/catalog/resources/' + draftA)).status).toBe(404)
   expect((await call('/api/v1/catalog/resources/0c200000-0000-4000-8000-000000000001')).status).toBe(404)
   expect((await call('/api/v1/catalog/resources/not-a-uuid')).status).toBe(404)
+
+  const events = await body(await call('/api/v1/catalog/events'))
+  expect(events.events.map((event: Json) => event.id)).toEqual([eventA])
+  expect(events.events[0]).toMatchObject({
+    title: 'Lagos Terrace Live', capacity: 40, priceMinor: 250_050,
+    operatorName: 'Lagos Terrace Collection', currency: 'NGN',
+  })
+  expect((await call('/api/v1/catalog/events/' + eventA)).status).toBe(200)
+  expect((await call('/api/v1/catalog/events/' + draftEventA)).status).toBe(404)
+  expect((await call('/api/v1/catalog/events/' + eventC)).status).toBe(404)
+  expect((await call('/api/v1/catalog/events/not-a-uuid')).status).toBe(404)
 })
 
 test.skipIf(!databaseUrl)('a venue quote is held, paid idempotently and confirmed with arrival details', async () => {
@@ -769,4 +824,147 @@ test.skipIf(!databaseUrl)('exactly one buyer can hold the last event spot and ex
     WHERE id = ${nextId}::uuid`
   const full = await postJson(path, orderInput())
   expect((await body(full)).error.code).toBe('SOLD_OUT')
+})
+
+test.skipIf(!databaseUrl)('a paid event order issues exactly one ticket and replays safely', async () => {
+  const path = `/api/v1/haven/sandbox/events/${eventA}/orders`
+  const input = eventOrderInput()
+  const created = await postJson(path, input)
+  expect(created.status).toBe(201)
+  const createdPayload = await body(created)
+  const order = createdPayload.order
+  expect(order).toMatchObject({
+    eventId: eventA, state: 'held', paymentState: 'pending', amountMinor: 250_050, currency: 'NGN',
+  })
+  expect(order.reference).toMatch(/^EV-[0-9A-F]{10}$/)
+  expect(createdPayload.payment).toMatchObject({ provider: 'simulated', state: 'pending', amountMinor: 250_050 })
+  expect(createdPayload.paymentUrl).toContain('/sandbox/event-pay/')
+  expect(createdPayload.paymentUrl).toContain('token=')
+
+  const replay = await postJson(path, input)
+  expect(replay.status).toBe(200)
+  expect((await body(replay)).order.id).toBe(order.id)
+  const conflict = await postJson(path, { ...input, proof: proof() })
+  expect(conflict.status).toBe(409)
+  expect((await body(conflict)).error.code).toBe('ORDER_CONFLICT')
+
+  const impostor = await eventOrderStatus(order.id, proof())
+  expect(impostor.response.status).toBe(404)
+  expect((await eventOrderConfirm(order.id, proof())).response.status).toBe(404)
+
+  const paymentPage = await call(eventPaymentParts(createdPayload.paymentUrl).path)
+  expect(paymentPage.status).toBe(200)
+  const paymentHtml = await paymentPage.text()
+  expect(paymentHtml).toContain('Simulated event payment')
+  expect(paymentHtml).toContain('Lagos Terrace Live')
+  expect(paymentHtml).toContain('₦2,500.50')
+
+  const paid = await payEventProvider(createdPayload.paymentUrl)
+  expect(paid.status).toBe(200)
+  expect(await paid.text()).toContain('Payment paid')
+
+  const verified = await eventOrderStatus(order.id, input.proof)
+  expect(verified.response.status).toBe(200)
+  expect(verified.payload.order).toMatchObject({ state: 'issued', paymentState: 'paid' })
+  expect(verified.payload.order.confirmedAt).toBeTruthy()
+  expect(verified.payload.payment.state).toBe('paid')
+  expect(verified.payload.payment.verifiedAt).toBeTruthy()
+  expect(verified.payload.ticket.code).toMatch(/^TKT-[0-9A-F]{12}$/)
+  expect(verified.payload.ticket.eventId).toBe(eventA)
+
+  const confirmed = await eventOrderConfirm(order.id, input.proof)
+  expect(confirmed.response.status).toBe(200)
+  expect(confirmed.payload.ticket.id).toBe(verified.payload.ticket.id)
+  const repeated = await eventOrderConfirm(order.id, input.proof)
+  expect(repeated.response.status).toBe(200)
+  expect(repeated.payload.ticket.id).toBe(verified.payload.ticket.id)
+
+  const [tickets] = await db`
+    SELECT count(*)::int AS count FROM event_ticket WHERE order_id = ${order.id}::uuid
+  ` as Array<{ count: number }>
+  expect(tickets!.count).toBe(1)
+})
+
+test.skipIf(!databaseUrl)('a failed event payment never issues a ticket or confirms', async () => {
+  const path = `/api/v1/haven/sandbox/events/${eventA}/orders`
+  const input = eventOrderInput()
+  const created = await body(await postJson(path, input))
+  const declined = await payEventProvider(created.paymentUrl, 'fail')
+  expect(declined.status).toBe(200)
+  expect(await declined.text()).toContain('Payment failed')
+
+  const failed = await eventOrderStatus(created.order.id, input.proof)
+  expect(failed.response.status).toBe(200)
+  expect(failed.payload.order).toMatchObject({ state: 'held', paymentState: 'failed' })
+  expect(failed.payload.payment.state).toBe('failed')
+  expect(failed.payload.ticket).toBeNull()
+
+  const denied = await eventOrderConfirm(created.order.id, input.proof)
+  expect(denied.response.status).toBe(409)
+  expect(denied.payload.error.code).toBe('PAYMENT_NOT_VERIFIED')
+  const [tickets] = await db`
+    SELECT count(*)::int AS count FROM event_ticket WHERE order_id = ${created.order.id}::uuid
+  ` as Array<{ count: number }>
+  expect(tickets!.count).toBe(0)
+})
+
+test.skipIf(!databaseUrl)('a paid event order after hold expiry reconciles without a ticket or displacement', async () => {
+  const [event] = await db<{ id: string }[]>`
+    INSERT INTO event_session (operator_id, title, description, location, time_zone, starts_at, ends_at,
+      capacity, price_minor, publication_state)
+    SELECT id, 'Expiry event', 'Paid after expiry test', 'Victoria Island', 'Africa/Lagos',
+      now() + interval '3 days', now() + interval '3 days 2 hours', 1, 100000, 'published'
+    FROM operator WHERE display_name = 'Lagos Terrace Collection' RETURNING id
+  `
+  const path = `/api/v1/haven/sandbox/events/${event!.id}/orders`
+  const input = { ...eventOrderInput(), amountMinor: 100_000 }
+  const created = await body(await postJson(path, input))
+  expect(created.order.state).toBe('held')
+  expect((await payEventProvider(created.paymentUrl)).status).toBe(200)
+  await db`UPDATE event_ticket_order SET hold_expires_at = now() - interval '1 minute'
+    WHERE id = ${created.order.id}::uuid`
+
+  const reconciled = await eventOrderStatus(created.order.id, input.proof)
+  expect(reconciled.response.status).toBe(200)
+  expect(reconciled.payload.order).toMatchObject({ state: 'reconciliation', paymentState: 'paid' })
+  expect(reconciled.payload.ticket).toBeNull()
+  const confirmed = await eventOrderConfirm(created.order.id, input.proof)
+  expect(confirmed.response.status).toBe(200)
+  expect(confirmed.payload.order.state).toBe('reconciliation')
+  expect(confirmed.payload.ticket).toBeNull()
+
+  const [tickets] = await db`
+    SELECT count(*)::int AS count FROM event_ticket WHERE order_id = ${created.order.id}::uuid
+  ` as Array<{ count: number }>
+  expect(tickets!.count).toBe(0)
+
+  // The reconciled payment must not keep the expired spot from the next buyer.
+  const next = await postJson(path, { ...eventOrderInput(), amountMinor: 100_000 })
+  expect(next.status).toBe(201)
+})
+
+test.skipIf(!databaseUrl)('an operator account buys a ticket without losing operator access', async () => {
+  const owner = await signIn('owner@lagos-terrace.test')
+  expect(owner.response.status).toBe(303)
+  expect((await call('/team', { headers: { cookie: owner.cookie } })).status).toBe(200)
+  expect((await call('/events', { headers: { cookie: owner.cookie } })).status).toBe(200)
+
+  // Haven sends its signed-in account reference as the buyer reference, so the
+  // operator buys under the same account instead of a second shadow identity.
+  const buyerRef = 'operator-account:owner@lagos-terrace.test'
+  const input = eventOrderInput(buyerRef)
+  const created = await body(await postJson(`/api/v1/haven/sandbox/events/${eventA}/orders`, input))
+  expect((await payEventProvider(created.paymentUrl)).status).toBe(200)
+  const confirmed = await eventOrderConfirm(created.order.id, input.proof)
+  expect(confirmed.response.status).toBe(200)
+  expect(confirmed.payload.ticket).toBeTruthy()
+  expect(confirmed.payload.ticket.eventId).toBe(eventA)
+
+  const [stored] = await db<{ buyer_ref: string }[]>`
+    SELECT buyer_ref FROM event_ticket_order WHERE id = ${created.order.id}::uuid
+  `
+  expect(stored!.buyer_ref).toBe(buyerRef)
+  expect((await call('/team', { headers: { cookie: owner.cookie } })).status).toBe(200)
+  expect((await call('/events', { headers: { cookie: owner.cookie } })).status).toBe(200)
+  expect((await call('/events/new', { headers: { cookie: owner.cookie } })).status).toBe(200)
 })
