@@ -971,3 +971,41 @@ test.skipIf(!databaseUrl)('an operator account buys a ticket without losing oper
   expect((await call('/events', { headers: { cookie: owner.cookie } })).status).toBe(200)
   expect((await call('/events/new', { headers: { cookie: owner.cookie } })).status).toBe(200)
 })
+
+test.skipIf(!databaseUrl)('staff can inspect a paid ticket without using it and admit the guest only once', async () => {
+  const input = eventOrderInput()
+  const created = await body(await postJson(`/api/v1/haven/sandbox/events/${eventA}/orders`, input))
+  expect((await payEventProvider(created.paymentUrl)).status).toBe(200)
+  const { payload } = await eventOrderConfirm(created.order.id, input.proof)
+  const ticket = payload.ticket
+  const station = `/events/${eventA}/admission`
+  const desk = await signIn('frontdesk@lagos-terrace.test')
+  const other = await signIn('owner@kensington-mews.test')
+  const token = await csrf(desk.cookie, station)
+  const submit = (action: string, cookie = desk.cookie, csrfToken = token) => call(station + '/' + action, {
+    ...form({ _csrf: csrfToken, code: ticket.code }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie },
+  })
+
+  expect((await call(station)).status).toBe(303)
+  expect((await submit('inspect', other.cookie)).status).toBe(404)
+  expect((await submit('admit', other.cookie)).status).toBe(404)
+  expect((await submit('admit', desk.cookie, 'invalid')).status).toBe(403)
+  for (let count = 0; count < 2; count += 1) {
+    const inspection = await submit('inspect')
+    expect(inspection.status).toBe(200)
+    expect(inspection.headers.get('cache-control')).toBe('no-store')
+    expect(await inspection.text()).toContain('Admit guest')
+  }
+  expect(await db`SELECT 1 FROM event_ticket_admission WHERE ticket_id = ${ticket.id}::uuid`).toHaveLength(0)
+  const scans = await Promise.all([submit('admit'), submit('admit')])
+  expect(scans.map(response => response.status).sort()).toEqual([200, 409])
+  expect(await scans.find(response => response.status === 200)!.text()).toContain('Guest admitted')
+  const used = await submit('inspect')
+  expect(used.status).toBe(409)
+  expect(await used.text()).toContain('already been used')
+  expect(await db`SELECT 1 FROM event_ticket_admission WHERE ticket_id = ${ticket.id}::uuid`).toHaveLength(1)
+  const audit = await db`
+    SELECT actor_role FROM audit_event WHERE target_id = ${ticket.id}::uuid AND action = 'event.ticket_admitted'`
+  expect(audit).toEqual([{ actor_role: 'front_desk' }])
+})

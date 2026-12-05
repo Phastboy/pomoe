@@ -18,6 +18,7 @@ type EventSession = {
 }
 
 type PublicEvent = EventSession & { operator_name: string }
+type AdmissionTicket = { id: string; admitted_at: Date | null }
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const redirect = (location: string) => new Response(null, { status: 303, headers: { location } })
@@ -49,6 +50,43 @@ function csrfInput(session: Session) {
   return `<input type="hidden" name="_csrf" value="${escape(session.csrf)}">`
 }
 
+function admissionPage(session: Session, eventId: string, outcome?: { message: string; status: number; code?: string }) {
+  const path = `/events/${eventId}/admission`
+  const status = outcome?.status ?? 200
+  return workspace(session, 'Event admission', `<section class="panel narrow stack">
+    <h1>Event admission</h1>
+    ${outcome ? `<p class="alert ${status >= 400 ? 'alert-error' : 'alert-info'}" role="${status >= 400 ? 'alert' : 'status'}">${escape(outcome.message)}</p>` : ''}
+    ${outcome?.code ? `<form method="post" action="${path}/admit">
+      ${csrfInput(session)}<input type="hidden" name="code" value="${escape(outcome.code)}">
+      <button type="submit" class="button primary">Admit guest</button>
+    </form>` : ''}
+    <form method="post" action="${path}/inspect" class="stack">
+      ${csrfInput(session)}
+      <div class="field">
+        <label for="ticket-code">Ticket code</label>
+        <input id="ticket-code" name="code" type="text" required maxlength="16"
+          autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go">
+      </div>
+      <button type="submit" class="button secondary">Inspect ticket</button>
+    </form>
+    <a href="/events/${eventId}">Back to event</a>
+  </section>`, status)
+}
+
+async function findAdmissionTicket(db: SQL, session: Session, eventId: string, code: string, lock = false) {
+  const [ticket] = await db<AdmissionTicket[]>`
+    SELECT t.id, a.admitted_at FROM event_ticket t
+    JOIN event_session e ON e.id = t.event_id
+    JOIN operator op ON op.id = e.operator_id
+    JOIN event_ticket_order o ON o.id = t.order_id AND o.event_id = e.id
+    LEFT JOIN event_ticket_admission a ON a.ticket_id = t.id
+    WHERE e.id = ${eventId}::uuid AND e.operator_id = ${session.operatorId}::uuid AND op.approved
+      AND e.publication_state = 'published' AND o.state = 'issued'
+      AND o.payment_state = 'paid' AND t.ticket_code = ${code}
+    ${lock ? db`FOR UPDATE OF o` : db``}`
+  return ticket
+}
+
 function eventForm(session: Session, values: Record<string, string> = {}, error?: string) {
   return workspace(session, 'Create event', `<section class="panel narrow">
     <h1>Create event</h1>
@@ -76,6 +114,45 @@ function eventForm(session: Session, values: Record<string, string> = {}, error?
 }
 
 export function events(db: SQL) {
+  async function admission(request: Request, eventId: string, action: 'open' | 'inspect' | 'admit') {
+    const session = await currentSession(db, request)
+    if (!session) return redirect('/sign-in')
+    if (!can(session, 'event.admit')) return forbidden()
+    const [event] = uuidPattern.test(eventId) ? await db`
+      SELECT e.id FROM event_session e JOIN operator o ON o.id = e.operator_id
+      WHERE e.id = ${eventId}::uuid AND e.operator_id = ${session.operatorId}::uuid
+        AND e.publication_state = 'published' AND o.approved` : []
+    if (!event) return workspace(session, 'Event unavailable', '<h1>Event unavailable</h1>', 404)
+    if (action === 'open') return admissionPage(session, eventId)
+
+    const form = await readForm(request).catch(() => null)
+    if (!form || !await verifyCsrf(session, form)) return forbidden('Request denied')
+    const code = form.code?.trim().toUpperCase() ?? ''
+    const unavailable = { status: 404, message: 'This ticket is unavailable for this event.' }
+    const alreadyAdmitted = { status: 409, message: 'This ticket has already been used.' }
+    if (!/^TKT-[0-9A-F]{12}$/.test(code))
+      return admissionPage(session, eventId, { status: 422, message: 'Enter the ticket code shown in Haven.' })
+    if (action === 'inspect') {
+      const ticket = await findAdmissionTicket(db, session, eventId, code)
+      return admissionPage(session, eventId, !ticket ? unavailable : ticket.admitted_at ? alreadyAdmitted
+        : { status: 200, message: 'Ticket valid. Admit the guest when they enter.', code })
+    }
+
+    const result = await db.begin(async tx => {
+      const ticket = await findAdmissionTicket(tx, session, eventId, code, true)
+      if (!ticket) return unavailable
+      const [admitted] = await tx`
+        INSERT INTO event_ticket_admission (ticket_id) VALUES (${ticket.id}::uuid)
+        ON CONFLICT (ticket_id) DO NOTHING RETURNING ticket_id`
+      if (!admitted) return alreadyAdmitted
+      await tx`INSERT INTO audit_event (operator_id, actor_staff_id, actor_role, action, target_type, target_id)
+        VALUES (${session.operatorId}::uuid, ${session.staffId}::uuid, ${session.role},
+          'event.ticket_admitted', 'event_ticket', ${ticket.id}::uuid)`
+      return { status: 200, message: 'Guest admitted.' }
+    })
+    return admissionPage(session, eventId, result)
+  }
+
   return new Elysia({ name: 'event-publishing' })
     .get('/api/v1/catalog/events', async () => {
       const rows = await db<PublicEvent[]>`
@@ -165,6 +242,8 @@ export function events(db: SQL) {
           ? `<form method="post" action="/events/${event.id}/publish">
               ${csrfInput(session)}<button type="submit" class="button primary">Publish event</button>
             </form>` : ''}
+        ${event.publication_state === 'published' && can(session, 'event.admit')
+          ? `<a class="button primary" href="/events/${event.id}/admission">Event admission</a>` : ''}
         <a href="/events">Back to events</a>
       </section>`)
     })
@@ -189,4 +268,7 @@ export function events(db: SQL) {
       if (event) return redirect('/events/' + event.id)
       return workspace(session, 'Event unavailable', '<h1>Event unavailable to publish</h1>', 404)
     })
+    .get('/events/:id/admission', ({ request, params }) => admission(request, params.id, 'open'))
+    .post('/events/:id/admission/inspect', ({ request, params }) => admission(request, params.id, 'inspect'))
+    .post('/events/:id/admission/admit', ({ request, params }) => admission(request, params.id, 'admit'))
 }
