@@ -27,6 +27,9 @@ const draftA = '0a200000-0000-4000-8000-000000000003'
 const venueB = '0b200000-0000-4000-8000-000000000001'
 const stayB = '0b200000-0000-4000-8000-000000000002'
 const venueC = '0c200000-0000-4000-8000-000000000001'
+const eventA = '0a600000-0000-4000-8000-000000000001'
+const draftEventA = '0a600000-0000-4000-8000-000000000002'
+const eventC = '0c600000-0000-4000-8000-000000000001'
 
 const rateVenueA = '0a300000-0000-4000-8000-000000000001'
 const rateStayA = '0a300000-0000-4000-8000-000000000002'
@@ -114,6 +117,21 @@ await db.begin(async tx => {
         updated_at = now()`
   }
 
+  const events = [
+    [eventA, operatorA, 'Lagos Terrace Live', 'An intimate evening of live music on the Lagos Terrace, with a welcome drink and a maximum of forty guests.', 'Lagos Terrace, Victoria Island, Lagos', 'Africa/Lagos', 40, 250_050, 'published'],
+    [draftEventA, operatorA, 'Courtyard Sessions', 'A second listening session still being programmed. It must stay out of public discovery until published.', 'Lagos Terrace courtyard, Victoria Island, Lagos', 'Africa/Lagos', 24, 150_000, 'draft'],
+    [eventC, operatorC, 'Unapproved Arena Showcase', 'An event from an operator that has not been approved for the pilot. It must never reach Haven.', 'Central Business District, Abuja', 'Africa/Lagos', 100, 500_000, 'published'],
+  ] as const
+  for (const [id, operator, title, description, location, timeZone, capacity, price, state] of events) {
+    await tx`INSERT INTO event_session (id, operator_id, title, description, location, time_zone,
+        starts_at, ends_at, capacity, price_minor, publication_state)
+      VALUES (${id}, ${operator}, ${title}, ${description}, ${location}, ${timeZone},
+        now() + interval '90 days', now() + interval '90 days 3 hours', ${capacity}, ${price}, ${state})
+      ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, description = EXCLUDED.description,
+        location = EXCLUDED.location, time_zone = EXCLUDED.time_zone, capacity = EXCLUDED.capacity,
+        price_minor = EXCLUDED.price_minor, publication_state = EXCLUDED.publication_state`
+  }
+
   const rates = [
     [rateVenueA, venueA, 2_500_000, 'hour'],
     [rateStayA, stayA, 8_500_000, 'night'],
@@ -165,5 +183,6 @@ console.log('  Unapproved Arena (excluded): owner@unapproved-arena.test')
 console.log('  Revoked membership (excluded): revoked@lagos-terrace.test')
 console.log(`  Password for all seeded accounts: ${password}`)
 console.log('  Published pilot listings: The Amber Room (venue), Palm Suite (stay)')
+console.log('  Published pilot event: Lagos Terrace Live (40 spots, NGN 2,500.50)')
 
 await db.close()
