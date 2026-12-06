@@ -83,22 +83,38 @@ function scheduleLabel(row: ReservationRow) {
   return 'Schedule unavailable'
 }
 
-function reservationCard(row: ReservationRow) {
+function refundLabel(state: string) {
+  return ({ refunded: 'Refund processed', requested: 'Refund requested', processing: 'Refund processing',
+    needs_attention: 'Refund needs attention' } as Record<string, string>)[state] ?? 'Refund ' + state.replaceAll('_', ' ')
+}
+
+function bookingStatus(row: ReservationRow) {
+  const label = row.fulfilment_state === 'arrived' ? 'Guest arrived' :
+    row.inventory_state === 'reconciliation' ? 'Payment needs review' : 'Booking ' + row.inventory_state
+  return badge(label, stateTone(row.fulfilment_state === 'arrived' ? 'arrived' : row.inventory_state))
+}
+
+function bookingQuery(q: string) {
+  return q ? '?' + new URLSearchParams({ q }).toString() : ''
+}
+
+function reservationCard(row: ReservationRow, q = '') {
   const issues = row.inventory_state === 'reconciliation' || row.refund_state === 'needs_attention'
   return `<article class="booking-row${issues ? ' needs-attention' : ''}">
-    <div>
-      <p class="eyebrow">${escape(row.reference)} · ${escape(row.resource_title)}</p>
-      <h3>${row.guest_name ? escape(row.guest_name) : 'Haven guest'}</h3>
-      <p>${escape(scheduleLabel(row))}</p>
-      <p class="muted">${row.guest_count} guest${row.guest_count === 1 ? '' : 's'} · ${escape(money(row.amount_minor, row.currency))}</p>
+    <div class="booking-identity">
+      <h3>${escape(row.resource_title)}</h3>
+      <p>${escape(row.guest_name ?? 'Haven guest')} · ${row.guest_count} guest${row.guest_count === 1 ? '' : 's'}</p>
+      <p class="muted">${escape(row.reference)} · ${escape(scheduleLabel(row))}</p>
     </div>
-    <div class="row-statuses">
-      ${badge(row.inventory_state, stateTone(row.inventory_state))}
-      ${badge(row.payment_state, stateTone(row.payment_state))}
-      ${badge(row.fulfilment_state, stateTone(row.fulfilment_state))}
-      ${row.refund_state !== 'none' ? badge('refund ' + row.refund_state, stateTone(row.refund_state)) : ''}
+    <div class="booking-status">
+      <strong class="booking-amount">${escape(money(row.amount_minor, row.currency))}</strong>
+      <div class="row-statuses">
+        ${bookingStatus(row)}
+        ${row.refund_state !== 'none' ? badge(refundLabel(row.refund_state), stateTone(row.refund_state))
+          : badge('Payment ' + row.payment_state, stateTone(row.payment_state))}
+      </div>
     </div>
-    <a class="button secondary" href="/bookings/${escape(row.id)}">Open booking</a>
+    <a class="button secondary" href="/bookings/${escape(row.id + bookingQuery(q))}" aria-label="Open booking for ${escape(row.guest_name ?? row.resource_title)}">Open booking</a>
   </article>`
 }
 
@@ -308,7 +324,7 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
         </section>
       </div>
       <section class="panel"><div class="section-heading"><h2>Latest bookings</h2><a href="/bookings">All bookings</a></div>
-        ${rows.slice(0, 6).map(reservationCard).join('') || '<p class="muted">No bookings yet.</p>'}
+        ${rows.slice(0, 6).map(row => reservationCard(row)).join('') || '<p class="muted">No bookings yet.</p>'}
       </section>`
       return shell(session, { title: 'Today', active: 'today', content })
     })
@@ -614,15 +630,15 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
         q ? db`(res.reference ILIKE ${'%' + q + '%'} OR res.buyer_ref ILIKE ${'%' + q + '%'}
           OR COALESCE(res.guest_name, '') ILIKE ${'%' + q + '%'} OR r.title ILIKE ${'%' + q + '%'})` : db`TRUE`)
       const content = `<section class="page-heading">
-        <div><p class="eyebrow">Fulfilment</p><h1>Bookings</h1><p class="muted">Scoped lookup, arrival confirmation, cancellation and refund status.</p></div>
+        <div><p class="eyebrow">Fulfilment</p><h1>Bookings</h1><p class="muted">Find a guest reservation and check the next action.</p></div>
       </section>
-      <form method="get" action="/bookings" class="search-form" role="search">
+      <form method="get" action="/bookings" class="panel search-form booking-search" role="search">
         <label for="booking-search">Search bookings</label>
         <input id="booking-search" name="q" value="${escape(q)}" placeholder="Reference, guest or listing">
         <button type="submit" class="button primary">Search</button>
       </form>
       <section class="panel"><div class="booking-list">
-        ${rows.map(reservationCard).join('') || '<p class="muted">No bookings match this operator and search.</p>'}
+        ${rows.map(row => reservationCard(row, q)).join('') || '<p class="muted">No bookings match this operator and search.</p>'}
       </div></section>`
       return shell(session, { title: 'Bookings', active: 'bookings', content })
     })
@@ -642,65 +658,80 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
             OR a.target_id = ${row.resource_id}::uuid)
         ORDER BY a.created_at DESC LIMIT 30
       `
-      const canArrival = can(session, 'booking.arrival')
-      const canCancel = can(session, 'booking.cancel')
+      const q = (new URL(request.url).searchParams.get('q') ?? '').trim()
+      const search = bookingQuery(q)
+      const detailPath = '/bookings/' + row.id
+      const listPath = '/bookings' + search
+      const active = row.inventory_state === 'confirmed' && row.fulfilment_state === 'confirmed'
+      const canArrival = active && can(session, 'booking.arrival')
+      const canCancel = can(session, 'booking.cancel') && row.fulfilment_state !== 'arrived' &&
+        row.fulfilment_state !== 'cancelled' && row.inventory_state !== 'cancelled'
+      const cancelled = row.inventory_state === 'cancelled'
+      const reconcile = row.inventory_state === 'reconciliation'
+      const refundState = refund?.state ?? row.refund_state
+      const headline = refundState !== 'none' ? refundLabel(refundState)
+        : cancelled ? 'Booking cancelled'
+        : reconcile ? 'Payment needs review'
+        : row.fulfilment_state === 'arrived' ? 'Arrival confirmed'
+        : active ? (canArrival ? 'Ready for arrival' : 'Booking confirmed')
+        : 'Awaiting payment verification'
+      const guidance = refundState === 'refunded' ? 'The refund is recorded. This booking is closed.'
+        : refundState === 'needs_attention' ? 'Check the provider evidence and audit trail before advising the guest.'
+        : refundState !== 'none' ? 'Check the current refund status before advising the guest.'
+        : cancelled ? (row.payment_state === 'paid' ? 'The guest can request a refund in Haven.' : 'No verified payment to refund.')
+        : reconcile ? 'Payment was verified after the hold expired. Direct the guest to Haven for a refund.'
+        : row.fulfilment_state === 'arrived' ? 'No further arrival action is needed.'
+        : active ? (canArrival ? 'Confirm arrival when the guest checks in.' : 'Staff with arrival permission can check in the guest.')
+        : 'Wait for verified payment before confirming arrival.'
+      const actions = canArrival ? `<form method="post" action="${escape(detailPath + '/arrival' + search)}">
+        <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
+        <button type="submit" class="button primary">Confirm arrival</button>
+      </form>` : ''
+      const eventLabels: Record<string, string> = {
+        'refund.refunded': 'Refund processed', 'refund.requested': 'Refund requested',
+        'booking.cancelled': 'Booking cancelled', 'booking.arrival_confirmed': 'Arrival confirmed',
+        'reservation.confirmed': 'Booking confirmed', 'reservation.hold_created': 'Hold created',
+      }
       const content = `<section class="page-heading">
         <div><p class="eyebrow">${escape(row.reference)} · ${escape(row.property_name)}</p>
           <h1>${escape(row.resource_title)}</h1><p class="muted">${escape(scheduleLabel(row))}</p></div>
-        <a class="button secondary" href="/bookings">Back to bookings</a>
+        <a class="button secondary" href="${escape(listPath)}">Back to bookings</a>
       </section>
-      <div class="status-strip">
-        ${badge('inventory ' + row.inventory_state, stateTone(row.inventory_state))}
-        ${badge('payment ' + row.payment_state, stateTone(row.payment_state))}
-        ${badge('fulfilment ' + row.fulfilment_state, stateTone(row.fulfilment_state))}
-        ${badge('refund ' + row.refund_state, stateTone(row.refund_state))}
-      </div>
-      ${row.inventory_state === 'reconciliation' ? `<div class="alert alert-error" role="alert">
-        <p><strong>Payment reconciliation required.</strong> The payment was verified after the inventory hold ended. This guest must not displace another reservation. Use the Haven refund path.</p></div>` : ''}
-      <div class="two-column">
-        <section class="panel">
+      <div class="booking-workspace">
+        <section class="panel booking-next" aria-labelledby="booking-next-title">
+          <div>
+            <div class="row-statuses">${bookingStatus(row)}${row.payment_state === 'paid' ? badge('Payment verified', 'good') : ''}</div>
+            <h2 id="booking-next-title">${escape(headline)}</h2>
+            <p>${escape(guidance)}</p>
+          </div>
+          ${refund ? `<div class="refund-total"><span>Refund amount</span><strong>${escape(money(refund.amount_minor, row.currency))}</strong></div>` : actions}
+        </section>
+        <section class="panel booking-reservation">
           <h2>Reservation</h2>
           <dl class="detail-list">
-            <div><dt>Booking reference</dt><dd>${escape(row.reference)}</dd></div>
-            <div><dt>Haven buyer</dt><dd>${escape(row.buyer_ref)}</dd></div>
             <div><dt>Guest</dt><dd>${escape(row.guest_name ?? 'Haven guest')}</dd></div>
             <div><dt>Guests</dt><dd>${row.guest_count}</dd></div>
             <div><dt>Schedule</dt><dd>${escape(scheduleLabel(row))}</dd></div>
-            <div><dt>Total</dt><dd>${escape(money(row.amount_minor, row.currency))}</dd></div>
-            <div><dt>Hold expires</dt><dd>${escape(formatDateTime(row.hold_expires_at, row.time_zone))}</dd></div>
-            ${row.confirmed_at ? `<div><dt>Confirmed</dt><dd>${escape(formatDateTime(row.confirmed_at, row.time_zone))}</dd></div>` : ''}
-            ${row.arrived_at ? `<div><dt>Arrived</dt><dd>${escape(formatDateTime(row.arrived_at, row.time_zone))}</dd></div>` : ''}
-            ${row.cancelled_at ? `<div><dt>Cancelled</dt><dd>${escape(formatDateTime(row.cancelled_at, row.time_zone))} · ${escape(row.cancellation_reason ?? '')}</dd></div>` : ''}
+            <div><dt>Booking total</dt><dd>${escape(money(row.amount_minor, row.currency))}</dd></div>
+            ${row.inventory_state === 'held' ? `<div><dt>Hold expires</dt><dd>${escape(formatDateTime(row.hold_expires_at, row.time_zone))}</dd></div>` : ''}
+            ${row.cancelled_at ? `<div><dt>Cancellation</dt><dd>${escape(row.cancellation_reason ?? 'No reason recorded')}</dd></div>` : ''}
           </dl>
-          <h3>Arrival details</h3>
-          <p>${escape(row.arrival_address)}</p><p>${escape(row.arrival_instructions)}</p>
-          <div class="form-actions">
-            ${canArrival ? `<form method="post" action="/bookings/${escape(row.id)}/arrival">
-              <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
-              <button type="submit" class="button primary"${row.fulfilment_state === 'cancelled' ? ' disabled' : ''}>Confirm arrival</button>
-            </form>` : ''}
-          </div>
-          ${canCancel && row.fulfilment_state !== 'cancelled' && row.inventory_state !== 'cancelled' ? `<form method="post" action="/bookings/${escape(row.id)}/cancel" class="stack cancel-form">
+          ${!cancelled && !reconcile ? `<h3>Arrival details</h3><p>${escape(row.arrival_address)}</p><p>${escape(row.arrival_instructions)}</p>` : ''}
+          ${canCancel ? `<details class="booking-secondary"><summary>Cancel booking</summary><form method="post" action="${escape(detailPath + '/cancel' + search)}" class="stack cancel-form">
             <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
-            ${field({ name: 'reason', label: 'Cancellation reason', required: true, max: 500, help: 'The guest sees a full-refund option in Haven.' })}
+            ${field({ name: 'reason', label: 'Cancellation reason', required: true, max: 500, help: 'The guest can request a refund in Haven after a paid booking is cancelled.' })}
             <button type="submit" class="button danger">Cancel reservation</button>
-          </form>` : ''}
+          </form></details>` : ''}
+          <details class="booking-secondary"><summary>Booking reference and buyer ID</summary><p>${escape(row.reference)}</p><p>${escape(row.buyer_ref)}</p></details>
         </section>
-        <aside class="panel">
-          <h2>Refund</h2>
-          ${refund ? `<dl class="detail-list">
-            <div><dt>State</dt><dd>${badge(refund.state, stateTone(refund.state))}</dd></div>
-            <div><dt>Amount</dt><dd>${escape(money(refund.amount_minor, row.currency))}</dd></div>
-            <div><dt>Attempts</dt><dd>${refund.attempts}</dd></div>
-          </dl>
-          ${refund.provider_evidence ? `<details><summary>Provider evidence</summary><pre>${escape(JSON.stringify(refund.provider_evidence, null, 2))}</pre></details>` : ''}`
-            : '<p class="muted">No refund request. Operator cancellation exposes the refund action to the guest in Haven.</p>'}
-          <h2>Audit trail</h2>
+        <section class="panel booking-history">
+          <h2>Activity</h2>
           <ol class="audit-list">
-            ${trail.map(event => `<li><p><strong>${escape(event.action)}</strong> · ${escape(formatDateTime(event.created_at, row.time_zone))}</p>
-              <p class="muted">${escape(event.staff_name ?? 'Haven guest')}${event.actor_role ? ' · ' + escape(event.actor_role) : ''}${event.reason ? ' · ' + escape(event.reason) : ''}</p></li>`).join('') || '<li class="muted">No audit entries.</li>'}
+            ${trail.map(event => `<li><p><strong>${escape(eventLabels[event.action] ?? event.action.replace(/[._]/g, ' '))}</strong></p>
+              <p class="muted">${escape(formatDateTime(event.created_at, row.time_zone))} · ${escape(event.staff_name ?? 'Haven guest')}${event.reason ? ' · ' + escape(event.reason) : ''}</p></li>`).join('') || '<li class="muted">No activity recorded.</li>'}
           </ol>
-        </aside>
+          ${refund ? `<details class="booking-secondary"><summary>Refund evidence</summary><p>Attempts: ${refund.attempts}</p>${refund.provider_evidence ? `<pre>${escape(JSON.stringify(refund.provider_evidence, null, 2))}</pre>` : ''}</details>` : ''}
+        </section>
       </div>`
       return shell(session, { title: row.reference, active: 'bookings', content })
     })
@@ -730,7 +761,7 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
       if (result instanceof ApiError)
         return shell(session, { title: 'Arrival not confirmed', active: 'bookings', status: result.status,
           content: errorPanel(result.message, '/bookings/' + params.id) })
-      return new Response(null, { status: 303, headers: { location: '/bookings/' + params.id } })
+      return new Response(null, { status: 303, headers: { location: '/bookings/' + params.id + bookingQuery(new URL(request.url).searchParams.get('q') ?? '') } })
     })
     .post('/bookings/:id/cancel', async ({ params, request }) => {
       const session = await requireSession(request)
@@ -762,7 +793,7 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
       if (outcome instanceof ApiError)
         return shell(session, { title: 'Cancellation not completed', active: 'bookings', status: outcome.status,
           content: errorPanel(outcome.message, '/bookings/' + params.id) })
-      return new Response(null, { status: 303, headers: { location: '/bookings/' + params.id } })
+      return new Response(null, { status: 303, headers: { location: '/bookings/' + params.id + bookingQuery(new URL(request.url).searchParams.get('q') ?? '') } })
     })
     .get('/team', async ({ request }) => {
       const session = await requireSession(request)

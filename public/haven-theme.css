@@ -1,0 +1,33 @@
+/* Surface and control colors follow the Haven web design system. */
+:root {
+  --haven-canvas: #f5f5f5;
+  --haven-panel: #ffffff;
+  --haven-surface: #f5f5f5;
+  --haven-hover: #eeeeee;
+  --haven-text: #171717;
+  --haven-muted: #595959;
+  --haven-control: #767676;
+  --haven-action: #171717;
+  --haven-on-action: #ffffff;
+  --haven-action-hover: #262626;
+  --haven-focus: #171717;
+  --haven-panel-radius: 28px;
+  --haven-surface-radius: 16px;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --haven-canvas: #101010;
+    --haven-panel: #171717;
+    --haven-surface: #262626;
+    --haven-hover: #333333;
+    --haven-text: #f5f5f5;
+    --haven-muted: #b8b8b8;
+    --haven-control: #a3a3a3;
+    --haven-action: #f5f5f5;
+    --haven-on-action: #171717;
+    --haven-action-hover: #e3e3e3;
+    --haven-focus: #f5f5f5;
+    color-scheme: dark;
+  }
+}
