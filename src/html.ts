@@ -19,7 +19,7 @@ export function formatDate(value: string | Date, timeZone = 'UTC') {
 export type PageOptions = {
   title: string
   content: string
-  active?: 'today' | 'calendar' | 'listings' | 'events' | 'bookings' | 'team' | 'audit' | 'none'
+  active?: 'overview' | 'today' | 'calendar' | 'listings' | 'events' | 'bookings' | 'team' | 'audit' | 'none'
   staffName?: string
   operatorName?: string
   role?: string
@@ -39,7 +39,8 @@ export function documentPage(options: PageOptions) {
     <a class="workspace-brand" href="/"><span class="workspace-mark" aria-hidden="true">VS</span><span>Venues &amp; Stays</span></a>
     <p class="workspace-operator">${escape(options.operatorName ?? '')}<span>${escape((options.role ?? '').replace('_', ' '))}</span></p>
     <nav class="workspace-nav" aria-label="Workspace">
-      ${navItem(options.active, 'today', '/', 'Today')}
+      ${options.role === 'owner' || options.role === 'manager' ? navItem(options.active, 'overview', '/', 'Overview') : ''}
+      ${navItem(options.active, 'today', '/today', 'Today')}
       ${navItem(options.active, 'calendar', '/calendar', 'Calendar')}
       ${navItem(options.active, 'listings', '/listings', 'Listings')}
       ${navItem(options.active, 'events', '/events', 'Events')}
