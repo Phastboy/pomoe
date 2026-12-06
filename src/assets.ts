@@ -34,6 +34,7 @@ async function serve(path: string, cacheControl: string) {
 export function staticAssets() {
   return new Elysia({ name: 'static-assets' })
     .get('/style.css', () => serve('style.css', 'public, max-age=300'))
+    .get('/haven-theme.css', () => serve('haven-theme.css', 'public, max-age=300'))
     .get('/media/:file', ({ params }) => {
       if (!/^[a-z0-9][a-z0-9._-]{0,80}$/i.test(params.file))
         return new Response('Not found', { status: 404 })

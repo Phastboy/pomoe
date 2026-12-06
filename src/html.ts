@@ -57,6 +57,7 @@ export function documentPage(options: PageOptions) {
   return `<!doctype html>
 <html lang="en">
 <head>
+<meta name="color-scheme" content="light dark">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escape(options.title)} · Venues &amp; Stays</title>
