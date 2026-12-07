@@ -70,10 +70,8 @@ function readOidc(source: EnvSource, publicUrl: string): OidcConfig | undefined 
   if (values.every(value => !value)) return undefined
   if (values.some(value => !value))
     throw new Error('Configure all POMOE_OIDC_ISSUER, POMOE_OIDC_CLIENT_ID, POMOE_OIDC_CLIENT_SECRET and POMOE_OIDC_REDIRECT_URI settings together')
-  const issuerUrl = new URL(issuer!)
+  readUrl(issuer!, 'POMOE_OIDC_ISSUER')
   const redirectUrl = new URL(redirectUri!)
-  if ((issuerUrl.protocol !== 'http:' && issuerUrl.protocol !== 'https:') || issuerUrl.username || issuerUrl.password)
-    throw new Error('Configure an HTTP OIDC issuer origin without credentials')
   if (redirectUrl.origin !== new URL(publicUrl).origin ||
     (redirectUrl.protocol !== 'http:' && redirectUrl.protocol !== 'https:'))
     throw new Error('POMOE_OIDC_REDIRECT_URI must belong to the configured Pomoe public origin')
