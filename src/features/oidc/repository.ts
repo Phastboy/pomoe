@@ -24,15 +24,16 @@ export function postgresOidcStore(db: SQL): OidcStore {
     },
     async link({ iss, sub, staffId, email }) {
       return db.begin(async tx => {
-        const [bySubject] = await tx<{ staff_id: string }[]>`
-          SELECT staff_id FROM staff_oidc_link WHERE iss = ${iss} AND sub = ${sub}`
-        if (bySubject && bySubject.staff_id !== staffId) return 'conflict'
-        const [byStaff] = await tx<{ sub: string }[]>`
-          SELECT sub FROM staff_oidc_link WHERE iss = ${iss} AND staff_id = ${staffId}`
-        if (byStaff && byStaff.sub !== sub) return 'conflict'
-        await tx`INSERT INTO staff_oidc_link (iss, sub, staff_id, email)
-          VALUES (${iss}, ${sub}, ${staffId}, ${email}) ON CONFLICT (iss, sub) DO NOTHING`
-        return 'ok'
+        const [inserted] = await tx<{ staff_id: string }[]>`
+          INSERT INTO staff_oidc_link (iss, sub, staff_id, email)
+          VALUES (${iss}, ${sub}, ${staffId}, ${email})
+          ON CONFLICT DO NOTHING RETURNING staff_id`
+        if (inserted) return 'ok'
+        // After a concurrent insert wins either uniqueness check, only the
+        // exact same subject and staff pair is a successful retry.
+        const [existing] = await tx<{ staff_id: string }[]>`
+          SELECT staff_id FROM staff_oidc_link WHERE iss = ${iss} AND sub = ${sub} AND staff_id = ${staffId}`
+        return existing ? 'ok' : 'conflict'
       })
     },
     async unlink(staffId, iss) {

@@ -228,6 +228,28 @@ test.skipIf(!databaseUrl)('a linked subject cannot be shared by two staff member
   }
 })
 
+test.skipIf(!databaseUrl)('concurrent identity linking returns conflict for either uniqueness constraint', async () => {
+  const store = postgresOidcStore(db)
+  const identity = (iss: string, sub: string, staffId: string) => ({ iss, sub, staffId, email: 'synthetic@example.test' })
+  const sameSubject = 'https://subject-race.example.test'
+  const sameStaff = 'https://staff-race.example.test'
+  try {
+    for (const [first, second] of [
+      [identity(sameSubject, 'subject', ownerA), identity(sameSubject, 'subject', managerA)],
+      [identity(sameStaff, 'first', ownerA), identity(sameStaff, 'second', ownerA)],
+    ] as const) {
+      const results = await Promise.all([store.link(first), store.link(second)])
+      expect(results.toSorted()).toEqual(['conflict', 'ok'])
+      const winner = results[0] === 'ok' ? first : second
+      const loser = results[0] === 'ok' ? second : first
+      expect(await store.link(winner)).toBe('ok')
+      expect(await store.link(loser)).toBe('conflict')
+    }
+  } finally {
+    await db`DELETE FROM staff_oidc_link WHERE iss IN (${sameSubject}, ${sameStaff})`
+  }
+})
+
 test.skipIf(!databaseUrl)('the account page exposes shared sign-in linking to the signed-in staff member', async () => {
   const owner = await signIn('owner@lagos-terrace.test')
   const page = await call('/account', { headers: { cookie: owner.cookie } })
