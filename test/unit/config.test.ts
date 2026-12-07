@@ -62,3 +62,23 @@ test('requires HTTPS in production and falls back unknown environments to develo
   })))).not.toThrow()
   expect(loadConfig(source({ NODE_ENV: 'staging' })).nodeEnv).toBe('development')
 })
+
+test('loads optional shared-issuer linking only when all settings are present', () => {
+  expect(loadConfig(source()).oidc).toBeUndefined()
+  const oidc = {
+    POMOE_OIDC_ISSUER: 'https://auth.example.test',
+    POMOE_OIDC_CLIENT_ID: 'pomoe',
+    POMOE_OIDC_CLIENT_SECRET: 'secret',
+    POMOE_OIDC_REDIRECT_URI: 'http://localhost:3200/auth/oidc/callback',
+  }
+  expect(loadConfig(source(oidc)).oidc).toEqual({
+    issuer: 'https://auth.example.test', clientId: 'pomoe', clientSecret: 'secret',
+    redirectUri: 'http://localhost:3200/auth/oidc/callback',
+  })
+  expect(() => loadConfig(source({ POMOE_OIDC_ISSUER: 'https://auth.example.test' })))
+    .toThrow('Configure all POMOE_OIDC')
+  expect(() => loadConfig(source({ ...oidc, POMOE_OIDC_REDIRECT_URI: 'http://other.example.test/callback' })))
+    .toThrow('POMOE_OIDC_REDIRECT_URI')
+  expect(() => loadConfig(source({ ...oidc, POMOE_OIDC_ISSUER: 'ftp://auth.example.test' })))
+    .toThrow('HTTP OIDC issuer')
+})

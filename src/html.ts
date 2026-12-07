@@ -19,7 +19,7 @@ export function formatDate(value: string | Date, timeZone = 'UTC') {
 export type PageOptions = {
   title: string
   content: string
-  active?: 'overview' | 'today' | 'calendar' | 'listings' | 'events' | 'bookings' | 'team' | 'audit' | 'none'
+  active?: 'overview' | 'today' | 'calendar' | 'listings' | 'events' | 'bookings' | 'team' | 'audit' | 'account' | 'none'
   staffName?: string
   operatorName?: string
   role?: string
@@ -47,6 +47,7 @@ export function documentPage(options: PageOptions) {
       ${navItem(options.active, 'bookings', '/bookings', 'Bookings')}
       ${navItem(options.active, 'team', '/team', 'Team')}
       ${navItem(options.active, 'audit', '/audit', 'Audit')}
+      ${navItem(options.active, 'account', '/account', 'Account')}
     </nav>
     <form method="post" action="/sign-out" class="workspace-sign-out">
       <input type="hidden" name="_csrf" value="${escape(options.csrf ?? '')}">

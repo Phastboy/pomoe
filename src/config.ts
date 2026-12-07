@@ -1,3 +1,5 @@
+import type { OidcConfig } from './features/oidc/contracts'
+
 export type EnvSource = Record<string, string | undefined>
 
 export type Config = {
@@ -12,6 +14,8 @@ export type Config = {
   holdMinutes: number
   quoteMinutes: number
   seedPassword: string
+  /** Optional shared issuer for explicit staff identity linking. */
+  oidc: OidcConfig | undefined
   geoapifyApiKey?: string | undefined
 }
 
@@ -57,6 +61,25 @@ function readMinutes(value: string | undefined, fallback: number, key: string): 
   return minutes
 }
 
+function readOidc(source: EnvSource, publicUrl: string): OidcConfig | undefined {
+  const issuer = source.POMOE_OIDC_ISSUER?.trim()
+  const clientId = source.POMOE_OIDC_CLIENT_ID?.trim()
+  const clientSecret = source.POMOE_OIDC_CLIENT_SECRET?.trim()
+  const redirectUri = source.POMOE_OIDC_REDIRECT_URI?.trim()
+  const values = [issuer, clientId, clientSecret, redirectUri]
+  if (values.every(value => !value)) return undefined
+  if (values.some(value => !value))
+    throw new Error('Configure all POMOE_OIDC_ISSUER, POMOE_OIDC_CLIENT_ID, POMOE_OIDC_CLIENT_SECRET and POMOE_OIDC_REDIRECT_URI settings together')
+  const issuerUrl = new URL(issuer!)
+  const redirectUrl = new URL(redirectUri!)
+  if ((issuerUrl.protocol !== 'http:' && issuerUrl.protocol !== 'https:') || issuerUrl.username || issuerUrl.password)
+    throw new Error('Configure an HTTP OIDC issuer origin without credentials')
+  if (redirectUrl.origin !== new URL(publicUrl).origin ||
+    (redirectUrl.protocol !== 'http:' && redirectUrl.protocol !== 'https:'))
+    throw new Error('POMOE_OIDC_REDIRECT_URI must belong to the configured Pomoe public origin')
+  return { issuer: issuer!, clientId: clientId!, clientSecret: clientSecret!, redirectUri: redirectUri! }
+}
+
 export function loadConfig(source: EnvSource = Bun.env): Config {
   const port = readPort(source.PORT)
   const nodeEnv = source.NODE_ENV === 'production' || source.NODE_ENV === 'test'
@@ -78,6 +101,7 @@ export function loadConfig(source: EnvSource = Bun.env): Config {
     holdMinutes: readMinutes(source.HOLD_MINUTES, 15, 'HOLD_MINUTES'),
     quoteMinutes: readMinutes(source.QUOTE_MINUTES, 10, 'QUOTE_MINUTES'),
     seedPassword: source.SEED_PASSWORD || 'haven-demo-password',
+    oidc: readOidc(source, source.PUBLIC_URL || `http://localhost:${port}`),
     geoapifyApiKey: source.GEOAPIFY_API_KEY?.trim() || undefined,
   }
 }
