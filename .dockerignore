@@ -1,0 +1,11 @@
+*
+!Dockerfile
+!package.json
+!bun.lock
+!src/
+!src/**
+!public/
+!public/**
+!db/
+!db/migrations/
+!db/migrations/*.sql
