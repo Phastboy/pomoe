@@ -3,6 +3,7 @@ import type { SQL } from 'bun'
 import { Elysia } from 'elysia'
 import { escape, field, page } from '../html'
 import type { Config } from '../config'
+import type { OidcClaims } from './oidc/contracts'
 
 export const SESSION_COOKIE = 'vs_operator_session'
 
@@ -35,7 +36,7 @@ function cookieValue(request: Request, name: string) {
   return match?.[1] ?? ''
 }
 
-export async function currentSession(db: SQL, request: Request): Promise<Session | null> {
+export async function currentSession(db: SQL, request: Request, config: Config): Promise<Session | null> {
   const token = cookieValue(request, SESSION_COOKIE)
   if (!/^[A-Za-z0-9_-]{43,128}$/.test(token)) return null
   const [row] = await db<SessionRow[]>`
@@ -45,7 +46,9 @@ export async function currentSession(db: SQL, request: Request): Promise<Session
     JOIN staff st ON st.id = s.staff_id
     JOIN operator o ON o.id = s.operator_id
     JOIN membership m ON m.operator_id = s.operator_id AND m.staff_id = s.staff_id
-    WHERE s.token_hash = ${hashToken(token)} AND s.expires_at > now() AND m.revoked_at IS NULL
+    WHERE s.token_hash = ${hashToken(token)} AND s.expires_at > now() AND m.revoked_at IS NULL AND o.approved
+      AND (s.oidc_iss = ${config.oidc?.issuer ?? null}
+        OR (s.oidc_iss IS NULL AND ${config.oidcMigrationEnabled}))
   `
   if (!row) return null
   return {
@@ -100,10 +103,10 @@ export async function readForm(request: Request): Promise<Record<string, string>
 function signInContent(havenOffersUrl: string, message = '', values: Record<string, string> = {}) {
   return `<section class="sign-in-card">
       <p class="eyebrow">Operator workspace</p>
-      <h1>Sign in to manage venues and stays</h1>
-      <p class="muted">Guest discovery and checkout stay in Haven. This workspace is for approved operators only.</p>
+      <h1>Link your existing Pomoe account</h1>
+      <p class="muted">Use your current staff credentials during setup, then link Your ID from Account.</p>
       ${message ? `<div class="alert alert-error" role="alert">${escape(message)}</div>` : ''}
-      <form method="post" action="/sign-in" class="stack">
+      <form method="post" action="/sign-in/local" class="stack">
         ${field({ name: 'email', label: 'Work email', type: 'email', value: values.email ?? '', required: true, autocomplete: 'username' })}
         ${field({ name: 'password', label: 'Password', type: 'password', required: true, autocomplete: 'current-password' })}
         <button type="submit" class="button primary">Sign in</button>
@@ -114,10 +117,45 @@ function signInContent(havenOffersUrl: string, message = '', values: Record<stri
 
 type StaffRow = { id: string; email: string; display_name: string; password_hash: string; operator_id: string; role: Role; approved: boolean }
 
+type StaffMembership = { id: string; operator_id: string; role: Role }
+
+async function issueSession(db: SQL, config: Config, staff: StaffMembership, identity?: OidcClaims) {
+  const token = randomToken()
+  await db`
+    INSERT INTO operator_session (token_hash, staff_id, operator_id, csrf_token, expires_at, oidc_iss, oidc_sub)
+    VALUES (${hashToken(token)}, ${staff.id}, ${staff.operator_id}, ${randomToken()}, now() + interval '7 days',
+      ${identity?.iss ?? null}, ${identity?.sub ?? null})
+  `
+  await db`INSERT INTO audit_event (operator_id, actor_staff_id, actor_role, action, target_type, detail)
+    VALUES (${staff.operator_id}, ${staff.id}, ${staff.role}, 'session.sign_in', 'staff',
+      ${db.json({ method: identity ? 'your-id' : 'password-migration' })}::jsonb)`
+  const response = new Response(null, { status: 303, headers: { location: identity ? '/' : '/account', 'cache-control': 'no-store' } })
+  const secure = config.publicUrl.startsWith('https:') ? '; Secure' : ''
+  response.headers.set('set-cookie', `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800${secure}`)
+  return response
+}
+
+export async function startStaffSession(db: SQL, config: Config, identity: OidcClaims) {
+  if (identity.iss !== config.oidc?.issuer) return null
+  return db.begin(async tx => {
+    const [staff] = await tx<StaffMembership[]>`
+      SELECT l.staff_id AS id, m.operator_id, m.role
+      FROM staff_oidc_link l
+      JOIN membership m ON m.staff_id = l.staff_id AND m.revoked_at IS NULL
+      JOIN operator o ON o.id = m.operator_id AND o.approved
+      WHERE l.iss = ${identity.iss} AND l.sub = ${identity.sub}
+      ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'manager' THEN 1 ELSE 2 END, m.created_at, m.operator_id
+      LIMIT 1 FOR SHARE OF l, m, o
+    `
+    return staff ? issueSession(tx, config, staff, identity) : null
+  })
+}
+
 export function authRoutes(db: SQL, config: Config) {
   const havenOffersUrl = new URL('/offers?category=venues', config.returnUrl).href
   return new Elysia({ name: 'operator-auth' })
-    .get('/sign-in', ({ request }) => {
+    .get('/sign-in/local', ({ request }) => {
+      if (!config.oidcMigrationEnabled) return new Response(null, { status: 404 })
       const url = new URL(request.url)
       return page({
         title: 'Operator sign in',
@@ -125,7 +163,8 @@ export function authRoutes(db: SQL, config: Config) {
         content: signInContent(havenOffersUrl, url.searchParams.get('error') === 'invalid' ? 'Check your email and password.' : ''),
       })
     })
-    .post('/sign-in', async ({ request }) => {
+    .post('/sign-in/local', async ({ request }) => {
+      if (!config.oidcMigrationEnabled) return new Response(null, { status: 404 })
       const form = await readForm(request)
       const email = (form.email ?? '').trim().toLowerCase()
       const password = form.password ?? ''
@@ -139,7 +178,7 @@ export function authRoutes(db: SQL, config: Config) {
         LIMIT 1
       `
       if (!staff || !(await Bun.password.verify(password, staff.password_hash))) {
-        return new Response(null, { status: 303, headers: { location: '/sign-in?error=invalid' } })
+        return new Response(null, { status: 303, headers: { location: '/sign-in/local?error=invalid' } })
       }
       if (!staff.approved) {
         return page({
@@ -149,29 +188,21 @@ export function authRoutes(db: SQL, config: Config) {
             <p>Ask the pilot owner to approve the operator before using the workspace.</p></section>`,
         }, 403)
       }
-      const token = randomToken()
-      const csrf = randomToken()
-      await db`
-        INSERT INTO operator_session (token_hash, staff_id, operator_id, csrf_token, expires_at)
-        VALUES (${hashToken(token)}, ${staff.id}, ${staff.operator_id}, ${csrf}, now() + interval '7 days')
-      `
-      await db`INSERT INTO audit_event (operator_id, actor_staff_id, actor_role, action, target_type, detail)
-        VALUES (${staff.operator_id}, ${staff.id}, ${staff.role}, 'session.sign_in', 'staff', ${db.json({ email })}::jsonb)`
-      const response = new Response(null, { status: 303, headers: { location: '/' } })
-      const secure = config.publicUrl.startsWith('https:') ? '; Secure' : ''
-      response.headers.set('set-cookie',
-        `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800${secure}`)
-      return response
+      return db.begin(tx => issueSession(tx, config, staff))
     })
+    .get('/signed-out', () => page({
+      title: 'Signed out', active: 'none', noindex: true,
+      content: '<section class="sign-in-card"><h1>Signed out</h1><p><a class="button primary" href="/sign-in">Sign in with Your ID</a></p></section>',
+    }))
     .post('/sign-out', async ({ request }) => {
-      const session = await currentSession(db, request)
+      const session = await currentSession(db, request, config)
       if (session) {
         const form = await readForm(request)
-        if (await verifyCsrf(session, form))
-          await db`DELETE FROM operator_session WHERE token_hash = ${session.tokenHash}`
+        if (!(await verifyCsrf(session, form))) return forbidden()
+        await db`DELETE FROM operator_session WHERE token_hash = ${session.tokenHash}`
       }
-      const response = new Response(null, { status: 303, headers: { location: '/sign-in' } })
-      response.headers.set('set-cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`)
+      const response = new Response(null, { status: 303, headers: { location: '/signed-out', 'cache-control': 'no-store' } })
+      response.headers.set('set-cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${config.publicUrl.startsWith('https:') ? '; Secure' : ''}`)
       return response
     })
 }

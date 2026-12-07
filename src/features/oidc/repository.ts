@@ -13,7 +13,7 @@ export function postgresOidcStore(db: SQL): OidcStore {
     },
     async consumePending(state: string) {
       const [row] = await db<{
-        state: string; code_verifier: string; nonce: string; staff_id: string; return_to: string
+        state: string; code_verifier: string; nonce: string; staff_id: string | null; return_to: string
       }[]>`DELETE FROM staff_oidc_pending WHERE state = ${state} AND expires_at > now()
         RETURNING state, code_verifier, nonce, staff_id, return_to`
       if (!row) return null

@@ -24,6 +24,7 @@ const config = loadConfig({
   DATABASE_URL: databaseUrl,
   SERVICE_TOKEN: serviceToken,
   PUBLIC_URL: origin,
+  POMOE_OIDC_MIGRATION_ENABLED: 'true',
   HAVEN_SANDBOX_RETURN_URL: 'http://localhost:3101/venues/checkout',
   POMOE_OIDC_ISSUER: issuer,
   POMOE_OIDC_CLIENT_ID: 'pomoe-test',
@@ -50,7 +51,7 @@ async function route(kind: string, id: string, token = serviceToken) {
 }
 
 async function signIn(email: string) {
-  const response = await call('/sign-in', {
+  const response = await call('/sign-in/local', {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ email, password }).toString(),

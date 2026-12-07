@@ -16,6 +16,7 @@ export type Config = {
   seedPassword: string
   /** Optional shared issuer for explicit staff identity linking. */
   oidc: OidcConfig | undefined
+  oidcMigrationEnabled: boolean
   geoapifyApiKey?: string | undefined
 }
 
@@ -100,6 +101,7 @@ export function loadConfig(source: EnvSource = Bun.env): Config {
     quoteMinutes: readMinutes(source.QUOTE_MINUTES, 10, 'QUOTE_MINUTES'),
     seedPassword: source.SEED_PASSWORD || 'haven-demo-password',
     oidc: readOidc(source, source.PUBLIC_URL || `http://localhost:${port}`),
+    oidcMigrationEnabled: source.POMOE_OIDC_MIGRATION_ENABLED === 'true',
     geoapifyApiKey: source.GEOAPIFY_API_KEY?.trim() || undefined,
   }
 }

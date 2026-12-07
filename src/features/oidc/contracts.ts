@@ -9,7 +9,7 @@ export type OidcPending = {
   state: string
   verifier: string
   nonce: string
-  staffId: string
+  staffId: string | null
   returnTo: string
   expiresAt: Date
 }

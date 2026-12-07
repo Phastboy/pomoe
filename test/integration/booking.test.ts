@@ -23,6 +23,7 @@ const config = loadConfig({
   DATABASE_URL: databaseUrl,
   SERVICE_TOKEN: serviceToken,
   PUBLIC_URL: origin,
+  POMOE_OIDC_MIGRATION_ENABLED: 'true',
   HAVEN_SANDBOX_RETURN_URL: 'http://localhost:3101/venues/checkout',
   QUOTE_MINUTES: '10',
   HOLD_MINUTES: '15',
@@ -137,7 +138,7 @@ async function status(reservationId: string, reservationProof: string) {
 }
 
 async function signIn(email: string) {
-  const response = await call('/sign-in', {
+  const response = await call('/sign-in/local', {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ email, password }).toString(),
@@ -389,7 +390,7 @@ test.skipIf(!databaseUrl)('operator roles and publication are enforced by the se
   expect(await unapproved.response.text()).toContain('not approved for the pilot')
   const revoked = await signIn('revoked@lagos-terrace.test')
   expect(revoked.response.status).toBe(303)
-  expect(revoked.response.headers.get('location')).toBe('/sign-in?error=invalid')
+  expect(revoked.response.headers.get('location')).toBe('/sign-in/local?error=invalid')
 
   const frontDesk = await signIn('frontdesk@lagos-terrace.test')
   expect((await call('/team', { headers: { cookie: frontDesk.cookie } })).status).toBe(403)

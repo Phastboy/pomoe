@@ -1,3 +1,4 @@
+import type { Config } from '../../config'
 import type { SQL } from 'bun'
 import { Elysia } from 'elysia'
 import { localTimeToUtc } from '../../domain/time'
@@ -113,9 +114,9 @@ function eventForm(session: Session, values: Record<string, string> = {}, error?
   </section>`, error ? 422 : 200)
 }
 
-export function events(db: SQL) {
+export function events(db: SQL, config: Config) {
   async function admission(request: Request, eventId: string, action: 'open' | 'inspect' | 'admit') {
-    const session = await currentSession(db, request)
+    const session = await currentSession(db, request, config)
     if (!session) return redirect('/sign-in')
     if (!can(session, 'event.admit')) return forbidden()
     const [event] = uuidPattern.test(eventId) ? await db`
@@ -155,7 +156,7 @@ export function events(db: SQL) {
   }
 
   async function manageCancellation(request: Request, eventId: string, action: string) {
-    const session = await currentSession(db, request)
+    const session = await currentSession(db, request, config)
     if (!session) return redirect('/sign-in')
     if (!can(session, 'event.cancel')) return forbidden()
     const form = await readForm(request).catch(() => null)
@@ -223,7 +224,7 @@ export function events(db: SQL) {
       return event ? json({ event: publicEvent(event) }) : json({ error: 'Event unavailable' }, 404)
     })
     .get('/events', async ({ request }) => {
-      const session = await currentSession(db, request)
+      const session = await currentSession(db, request, config)
       if (!session) return redirect('/sign-in')
       if (!can(session, 'event.edit') && !can(session, 'event.admit')) return forbidden()
       const rows = await db<EventSession[]>`
@@ -240,12 +241,12 @@ export function events(db: SQL) {
       </article>`).join('') || '<p>No events yet.</p>'}</div>`)
     })
     .get('/events/new', async ({ request }) => {
-      const session = await currentSession(db, request)
+      const session = await currentSession(db, request, config)
       if (!session) return redirect('/sign-in')
       return can(session, 'event.edit') ? eventForm(session) : forbidden()
     })
     .post('/events', async ({ request }) => {
-      const session = await currentSession(db, request)
+      const session = await currentSession(db, request, config)
       if (!session) return redirect('/sign-in')
       if (!can(session, 'event.edit')) return forbidden()
       const values = await readForm(request).catch(() => null)
@@ -274,7 +275,7 @@ export function events(db: SQL) {
       return event ? redirect('/events/' + event.id) : forbidden()
     })
     .get('/events/:id', async ({ request, params }) => {
-      const session = await currentSession(db, request)
+      const session = await currentSession(db, request, config)
       if (!session) return redirect('/sign-in')
       if (!can(session, 'event.edit') && !can(session, 'event.admit')) return forbidden()
       const [event] = uuidPattern.test(params.id) ? await db<EventSession[]>`
@@ -317,7 +318,7 @@ export function events(db: SQL) {
       </section>`)
     })
     .post('/events/:id/publish', async ({ request, params }) => {
-      const session = await currentSession(db, request)
+      const session = await currentSession(db, request, config)
       if (!session) return redirect('/sign-in')
       if (!can(session, 'event.publish')) return forbidden()
       const values = await readForm(request).catch(() => null)
