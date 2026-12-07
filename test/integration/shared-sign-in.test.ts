@@ -3,6 +3,7 @@ import { SQL } from 'bun'
 import { createApp } from '../../src/app'
 import { loadConfig } from '../../src/config'
 import { startStaffSession } from '../../src/features/auth'
+import { provisionOperator } from '../../src/features/oidc/provisioning'
 
 const databaseUrl = process.env.VENUES_TEST_DATABASE_URL ?? process.env.DATABASE_URL
 const db = new SQL(databaseUrl ?? 'postgresql://unused@127.0.0.1:1/unused')
@@ -76,4 +77,35 @@ test.skipIf(!databaseUrl)('the temporary local session works only while migratio
   expect(cookie).toMatch(/^vs_operator_session=/)
   expect((await migrationApp.fetch(new Request(origin + '/account', { headers: { cookie } }))).status).toBe(200)
   expect((await call('/account', { headers: { cookie } })).headers.get('location')).toBe('/sign-in')
+})
+
+test.skipIf(!databaseUrl)('approved first-time operators can use Your ID without a Pomoe password', async () => {
+  const input = {
+    issuer, subject: 'new-operator-subject', email: 'new-operator@example.test',
+    staffName: 'New Operator', workspace: 'New Operator Workspace',
+  }
+  const claims = { iss: issuer, sub: input.subject, email: input.email, emailVerified: true as const }
+  expect(await startStaffSession(db, config, claims)).toBeNull()
+
+  const operatorId = await provisionOperator(db, input)
+  try {
+    const [staff] = await db<{ password_hash: string | null; role: string }[]>`
+      SELECT s.password_hash, m.role
+      FROM staff s JOIN membership m ON m.staff_id = s.id
+      WHERE s.email = ${input.email} AND m.operator_id = ${operatorId}`
+    expect(staff).toEqual({ password_hash: null, role: 'owner' })
+    await expect(provisionOperator(db, input)).rejects.toThrow('already uses this email')
+    const anotherEmail = { ...input, email: 'different-new-operator@example.test' }
+    await expect(provisionOperator(db, anotherEmail)).rejects.toThrow('already linked')
+    expect(await db`SELECT 1 FROM staff WHERE email = ${anotherEmail.email}`).toHaveLength(0)
+    expect(await db`SELECT 1 FROM operator WHERE display_name = ${input.workspace}`).toHaveLength(1)
+
+    const login = await startStaffSession(db, config, claims)
+    expect(login?.status).toBe(303)
+    const cookie = login?.headers.get('set-cookie')?.split(';')[0] ?? ''
+    expect((await call('/team', { headers: { cookie } })).status).toBe(200)
+  } finally {
+    await db`DELETE FROM operator WHERE id = ${operatorId}`
+    await db`DELETE FROM staff WHERE email = ${input.email}`
+  }
 })

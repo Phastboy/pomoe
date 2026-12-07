@@ -115,7 +115,7 @@ function signInContent(havenOffersUrl: string, message = '', values: Record<stri
     </section>`
 }
 
-type StaffRow = { id: string; email: string; display_name: string; password_hash: string; operator_id: string; role: Role; approved: boolean }
+type StaffRow = { id: string; email: string; display_name: string; password_hash: string | null; operator_id: string; role: Role; approved: boolean }
 
 type StaffMembership = { id: string; operator_id: string; role: Role }
 
@@ -177,7 +177,7 @@ export function authRoutes(db: SQL, config: Config) {
         ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'manager' THEN 1 ELSE 2 END, m.created_at
         LIMIT 1
       `
-      if (!staff || !(await Bun.password.verify(password, staff.password_hash))) {
+      if (!staff?.password_hash || !(await Bun.password.verify(password, staff.password_hash))) {
         return new Response(null, { status: 303, headers: { location: '/sign-in/local?error=invalid' } })
       }
       if (!staff.approved) {
