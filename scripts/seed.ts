@@ -10,7 +10,6 @@ import { SQL } from 'bun'
 
 const databaseUrl = Bun.env.DATABASE_URL
 if (!databaseUrl) throw new Error('DATABASE_URL is required')
-const password = Bun.env.SEED_PASSWORD || 'haven-demo-password'
 const db = new SQL(databaseUrl, { max: 1 })
 
 const operatorA = '0a000000-0000-4000-8000-000000000001'
@@ -45,7 +44,6 @@ const revokedA = '0a400000-0000-4000-8000-000000000004'
 const ownerB = '0b400000-0000-4000-8000-000000000001'
 const ownerC = '0c400000-0000-4000-8000-000000000001'
 
-const hash = await Bun.password.hash(password, { algorithm: 'argon2id' })
 
 await db.begin(async tx => {
   const operators = [
@@ -155,10 +153,9 @@ await db.begin(async tx => {
     [ownerC, 'owner@unapproved-arena.test', 'Pilot Applicant'],
   ] as const
   for (const [id, email, name] of staff) {
-    await tx`INSERT INTO staff (id, email, display_name, password_hash)
-      VALUES (${id}, ${email}, ${name}, ${hash})
-      ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, display_name = EXCLUDED.display_name,
-        password_hash = EXCLUDED.password_hash`
+    await tx`INSERT INTO staff (id, email, display_name)
+      VALUES (${id}, ${email}, ${name})
+      ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, display_name = EXCLUDED.display_name`
   }
 
   const memberships = [
@@ -188,7 +185,6 @@ console.log('  Lagos Terrace Collection (approved): owner@lagos-terrace.test, ma
 console.log('  Kensington Mews (approved, isolation/DST): owner@kensington-mews.test')
 console.log('  Unapproved Arena (excluded): owner@unapproved-arena.test')
 console.log('  Revoked membership (excluded): revoked@lagos-terrace.test')
-console.log(`  Password for all seeded accounts: ${password}`)
 console.log('  Published pilot listings: The Amber Room (venue), Palm Suite (stay)')
 console.log('  Published pilot event: Lagos Terrace Live (40 spots, NGN 2,500.50)')
 

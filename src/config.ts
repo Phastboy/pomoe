@@ -13,7 +13,6 @@ export type Config = {
   eventReturnUrl: string
   holdMinutes: number
   quoteMinutes: number
-  seedPassword: string
   /** Optional shared issuer for explicit staff identity linking. */
   oidc: OidcConfig | undefined
   geoapifyApiKey?: string | undefined
@@ -98,7 +97,6 @@ export function loadConfig(source: EnvSource = Bun.env): Config {
       'http://localhost:3101/events/checkout'), 'HAVEN_EVENT_RETURN_URL'),
     holdMinutes: readMinutes(source.HOLD_MINUTES, 15, 'HOLD_MINUTES'),
     quoteMinutes: readMinutes(source.QUOTE_MINUTES, 10, 'QUOTE_MINUTES'),
-    seedPassword: source.SEED_PASSWORD || 'haven-demo-password',
     oidc: readOidc(source, source.PUBLIC_URL || `http://localhost:${port}`),
     geoapifyApiKey: source.GEOAPIFY_API_KEY?.trim() || undefined,
   }

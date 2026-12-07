@@ -275,7 +275,7 @@ function locationLookup(lookup: ListingLookup) {
 }
 
 export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocationSearch(config.geoapifyApiKey)) {
-  const requireSession = async (request: Request) => currentSession(db, request)
+  const requireSession = async (request: Request) => currentSession(db, request, config)
 
   const renderListing = (row: ListingRow, session: Session, options: Parameters<typeof listingForm>[2] = {}) =>
     listingForm(row, session, {
@@ -816,32 +816,18 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
     .get('/account', async ({ request }) => {
       const session = await requireSession(request)
       if (!session) return new Response(null, { status: 303, headers: { location: '/sign-in' } })
-      const url = new URL(request.url)
       const [link] = config.oidc
         ? await db<{ email: string }[]>`
             SELECT email FROM staff_oidc_link WHERE staff_id = ${session.staffId} AND iss = ${config.oidc.issuer}
           `
         : []
-      const notice = url.searchParams.get('linked') ? 'Shared sign-in linked.'
-        : url.searchParams.get('unlinked') ? 'Shared sign-in removed.' : ''
       const content = `<section class="page-heading"><div><p class="eyebrow">Access</p><h1>Your account</h1>
         <p class="muted">${escape(session.staffName)} · ${escape(session.operatorName)}</p></div></section>
-      ${notice ? `<div class="alert alert-success" role="status">${escape(notice)}</div>` : ''}
       <section class="panel narrow">
         <h2>Shared sign-in</h2>
-        <p>Link the same shared account you use to sign in to Haven. Haven matches the issuer and subject
-          to route listing inquiries to you; the email address is shown for recognition only.</p>
-        ${!config.oidc ? `<div class="alert alert-info" role="status">Shared sign-in is not configured for this Pomoe instance.</div>`
-          : link ? `<dl class="detail-list"><div><dt>Linked identity</dt><dd>${escape(link.email)}</dd></div></dl>
-            <form method="post" action="/account/oidc/unlink" class="stack compact">
-              <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
-              <button type="submit" class="button danger">Remove shared sign-in</button>
-            </form>`
-          : `<form method="post" action="/account/oidc/link" class="stack compact">
-              <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
-              <p class="muted">You will be sent to the shared issuer, then returned here.</p>
-              <button type="submit" class="button primary">Link shared sign-in</button>
-            </form>`}
+        <p>Use the same Your ID account for Pomoe and Haven.</p>
+        ${!config.oidc ? `<div class="alert alert-info" role="status">Shared sign-in is unavailable.</div>` : ''}
+        ${link ? `<dl class="detail-list"><div><dt>Linked identity</dt><dd>${escape(link.email)}</dd></div></dl>` : ''}
       </section>`
       return shell(session, { title: 'Account', active: 'account', content })
     })
@@ -899,7 +885,7 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
             ${activeMembers.map(recipientOption).join('')}
           </fieldset>
           <p class="field-help">The recipient must keep an active membership. Revoking access stops new inquiries
-            immediately. Each staff member links their own shared sign-in from <a href="/account">Account</a>.</p>
+            immediately. Choose a staff member who already signs in with Your ID.</p>
           <button type="submit" class="button primary">Save recipient</button>
         </form>
       </section>

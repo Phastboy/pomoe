@@ -7,19 +7,18 @@ export function postgresOidcStore(db: SQL): OidcStore {
     async createPending(pending: OidcPending) {
       await db`DELETE FROM staff_oidc_pending WHERE expires_at < now()`
       await db`INSERT INTO staff_oidc_pending
-        (state, code_verifier, nonce, staff_id, return_to, expires_at)
-        VALUES (${pending.state}, ${pending.verifier}, ${pending.nonce}, ${pending.staffId},
-          ${pending.returnTo}, ${pending.expiresAt})`
+        (state, code_verifier, nonce, expires_at)
+        VALUES (${pending.state}, ${pending.verifier}, ${pending.nonce}, ${pending.expiresAt})`
     },
     async consumePending(state: string) {
       const [row] = await db<{
-        state: string; code_verifier: string; nonce: string; staff_id: string; return_to: string
+        state: string; code_verifier: string; nonce: string; expires_at: Date
       }[]>`DELETE FROM staff_oidc_pending WHERE state = ${state} AND expires_at > now()
-        RETURNING state, code_verifier, nonce, staff_id, return_to`
+        RETURNING state, code_verifier, nonce, expires_at`
       if (!row) return null
       return {
         state: row.state, verifier: row.code_verifier, nonce: row.nonce,
-        staffId: row.staff_id, returnTo: row.return_to, expiresAt: new Date(),
+        expiresAt: row.expires_at,
       }
     },
     async link({ iss, sub, staffId, email }) {
@@ -35,9 +34,6 @@ export function postgresOidcStore(db: SQL): OidcStore {
           SELECT staff_id FROM staff_oidc_link WHERE iss = ${iss} AND sub = ${sub} AND staff_id = ${staffId}`
         return existing ? 'ok' : 'conflict'
       })
-    },
-    async unlink(staffId, iss) {
-      await db`DELETE FROM staff_oidc_link WHERE staff_id = ${staffId} AND iss = ${iss}`
     },
   }
 }

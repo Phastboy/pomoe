@@ -4,6 +4,7 @@ import {
   buildAuthorizationUrl,
   calculatePKCECodeChallenge,
   discovery,
+  enableNonRepudiationChecks,
   randomNonce,
   randomPKCECodeVerifier,
   randomState,
@@ -20,23 +21,14 @@ function configuredClient(config: OidcConfig): Promise<Configuration> {
   if (!pending) {
     const insecure = config.issuer.startsWith('http://')
     pending = discovery(new URL(config.issuer), config.clientId, config.clientSecret, undefined,
-      insecure ? { execute: [allowInsecureRequests] } : undefined)
+      { execute: insecure ? [allowInsecureRequests, enableNonRepudiationChecks] : [enableNonRepudiationChecks] })
     configurations.set(key, pending)
     pending.catch(() => configurations.delete(key))
   }
   return pending
 }
 
-export function safeReturnTo(raw: string | undefined): string {
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) return '/account'
-  return raw
-}
-
-/** Starts an explicit link of the signed-in staff account to the shared issuer. */
-export async function startLink(
-  config: OidcConfig,
-  staffId: string,
-): Promise<{ pending: OidcPending; url: string }> {
+export async function startAuthorization(config: OidcConfig): Promise<{ pending: OidcPending; url: string }> {
   const client = await configuredClient(config)
   const verifier = randomPKCECodeVerifier()
   const codeChallenge = await calculatePKCECodeChallenge(verifier)
@@ -52,7 +44,7 @@ export async function startLink(
   }).href
   return {
     pending: {
-      state, verifier, nonce, staffId, returnTo: '/account',
+      state, verifier, nonce,
       expiresAt: new Date(Date.now() + 10 * 60 * 1000),
     },
     url,
@@ -60,7 +52,7 @@ export async function startLink(
 }
 
 /** openid-client verifies signature, audience, expiry, nonce and state. */
-export async function completeLink(
+export async function completeAuthorization(
   config: OidcConfig,
   currentUrl: URL,
   pending: OidcPending,

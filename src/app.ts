@@ -23,6 +23,6 @@ export function createApp(db: SQL, config: Config, searchPlaces?: Parameters<typ
     .use(oidcRoutes(db, config))
     .use(inquiryRouting(db, config))
     .use(dashboard(db, config, searchPlaces))
-    .use(events(db))
+    .use(events(db, config))
     .use(eventInventory(db, config))
 }

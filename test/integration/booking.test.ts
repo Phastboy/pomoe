@@ -3,10 +3,11 @@ import { randomBytes } from 'node:crypto'
 import { SQL } from 'bun'
 import { createApp } from '../../src/app'
 import { loadConfig } from '../../src/config'
+import { startStaffSession } from '../../src/features/auth'
 
 const databaseUrl = process.env.VENUES_TEST_DATABASE_URL ?? process.env.DATABASE_URL
 const serviceToken = 'local-sandbox-service-token-0123456789abcdefghijkl'
-const password = process.env.SEED_PASSWORD || 'haven-demo-password'
+const issuer = 'https://booking-staff.test'
 const origin = 'http://localhost:3200'
 
 const venueA = '0a200000-0000-4000-8000-000000000001'
@@ -23,6 +24,10 @@ const config = loadConfig({
   DATABASE_URL: databaseUrl,
   SERVICE_TOKEN: serviceToken,
   PUBLIC_URL: origin,
+  POMOE_OIDC_ISSUER: issuer,
+  POMOE_OIDC_CLIENT_ID: 'pomoe-booking-test',
+  POMOE_OIDC_CLIENT_SECRET: 'test-client-secret',
+  POMOE_OIDC_REDIRECT_URI: origin + '/auth/oidc/callback',
   HAVEN_SANDBOX_RETURN_URL: 'http://localhost:3101/venues/checkout',
   QUOTE_MINUTES: '10',
   HOLD_MINUTES: '15',
@@ -137,12 +142,12 @@ async function status(reservationId: string, reservationProof: string) {
 }
 
 async function signIn(email: string) {
-  const response = await call('/sign-in', {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ email, password }).toString(),
-  })
-  return { response, cookie: response.headers.get('set-cookie')?.split(';')[0] ?? '' }
+  const sub = email
+  await db`INSERT INTO staff_oidc_link (iss, sub, staff_id, email)
+    SELECT ${issuer}, ${sub}, id, email FROM staff WHERE email = ${email}
+    ON CONFLICT (iss, sub) DO NOTHING`
+  const response = await startStaffSession(db, config, { iss: issuer, sub, email, emailVerified: true })
+  return { response, cookie: response?.headers.get('set-cookie')?.split(';')[0] ?? '' }
 }
 
 async function csrf(cookie: string, path: string) {
@@ -310,7 +315,7 @@ test.skipIf(!databaseUrl)('an overnight stay is confirmed, then manager cancella
   expect(payout).toEqual({ state: 'paid', amount_minor: 25_500_000 })
 
   const frontDesk = await signIn('frontdesk@lagos-terrace.test')
-  expect(frontDesk.response.status).toBe(303)
+  expect(frontDesk.response?.status).toBe(303)
   const frontDeskCsrf = await csrf(frontDesk.cookie, '/bookings/' + reservationId)
   const denied = await call(`/bookings/${reservationId}/cancel`, {
     ...form({ _csrf: frontDeskCsrf, reason: 'Front desk should not cancel' }),
@@ -321,7 +326,7 @@ test.skipIf(!databaseUrl)('an overnight stay is confirmed, then manager cancella
   expect(stillConfirmed.payload.reservation.inventoryState).toBe('confirmed')
 
   const manager = await signIn('manager@lagos-terrace.test')
-  expect(manager.response.status).toBe(303)
+  expect(manager.response?.status).toBe(303)
   const managerCsrf = await csrf(manager.cookie, '/bookings/' + reservationId)
   const cancelled = await call(`/bookings/${reservationId}/cancel`, {
     ...form({ _csrf: managerCsrf, reason: 'Venue maintenance overrun' }),
@@ -385,11 +390,9 @@ test.skipIf(!databaseUrl)('an overnight stay is confirmed, then manager cancella
 
 test.skipIf(!databaseUrl)('operator roles and publication are enforced by the server', async () => {
   const unapproved = await signIn('owner@unapproved-arena.test')
-  expect(unapproved.response.status).toBe(403)
-  expect(await unapproved.response.text()).toContain('not approved for the pilot')
+  expect(unapproved.response).toBeNull()
   const revoked = await signIn('revoked@lagos-terrace.test')
-  expect(revoked.response.status).toBe(303)
-  expect(revoked.response.headers.get('location')).toBe('/sign-in?error=invalid')
+  expect(revoked.response).toBeNull()
 
   const frontDesk = await signIn('frontdesk@lagos-terrace.test')
   expect((await call('/team', { headers: { cookie: frontDesk.cookie } })).status).toBe(403)
@@ -757,7 +760,7 @@ test.skipIf(!databaseUrl)('operators can draft an event with a cap and only appr
   expect(invalid.status).toBe(422)
   expect(await invalid.text()).toContain('whole capacity from 1 to 10,000')
   expect((await save(frontDesk.cookie, 'unused')).status).toBe(403)
-  expect(unapprovedOwner.response.status).toBe(403)
+  expect(unapprovedOwner.response).toBeNull()
 
   const drafted = await save(manager.cookie, managerCsrf)
   expect(drafted.status).toBe(303)
@@ -948,7 +951,7 @@ test.skipIf(!databaseUrl)('a paid event order after hold expiry reconciles witho
 
 test.skipIf(!databaseUrl)('an operator account buys a ticket without losing operator access', async () => {
   const owner = await signIn('owner@lagos-terrace.test')
-  expect(owner.response.status).toBe(303)
+  expect(owner.response?.status).toBe(303)
   expect((await call('/team', { headers: { cookie: owner.cookie } })).status).toBe(200)
   expect((await call('/events', { headers: { cookie: owner.cookie } })).status).toBe(200)
 
