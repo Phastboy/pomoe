@@ -813,23 +813,104 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
           content: errorPanel(outcome.message, '/bookings/' + params.id) })
       return new Response(null, { status: 303, headers: { location: '/bookings/' + params.id + bookingQuery(new URL(request.url).searchParams.get('q') ?? '') } })
     })
+    .get('/account', async ({ request }) => {
+      const session = await requireSession(request)
+      if (!session) return new Response(null, { status: 303, headers: { location: '/sign-in' } })
+      const url = new URL(request.url)
+      const [link] = config.oidc
+        ? await db<{ email: string }[]>`
+            SELECT email FROM staff_oidc_link WHERE staff_id = ${session.staffId} AND iss = ${config.oidc.issuer}
+          `
+        : []
+      const notice = url.searchParams.get('linked') ? 'Shared sign-in linked.'
+        : url.searchParams.get('unlinked') ? 'Shared sign-in removed.' : ''
+      const content = `<section class="page-heading"><div><p class="eyebrow">Access</p><h1>Your account</h1>
+        <p class="muted">${escape(session.staffName)} · ${escape(session.operatorName)}</p></div></section>
+      ${notice ? `<div class="alert alert-success" role="status">${escape(notice)}</div>` : ''}
+      <section class="panel narrow">
+        <h2>Shared sign-in</h2>
+        <p>Link the same shared account you use to sign in to Haven. Haven matches the issuer and subject
+          to route listing inquiries to you; the email address is shown for recognition only.</p>
+        ${!config.oidc ? `<div class="alert alert-info" role="status">Shared sign-in is not configured for this Pomoe instance.</div>`
+          : link ? `<dl class="detail-list"><div><dt>Linked identity</dt><dd>${escape(link.email)}</dd></div></dl>
+            <form method="post" action="/account/oidc/unlink" class="stack compact">
+              <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
+              <button type="submit" class="button danger">Remove shared sign-in</button>
+            </form>`
+          : `<form method="post" action="/account/oidc/link" class="stack compact">
+              <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
+              <p class="muted">You will be sent to the shared issuer, then returned here.</p>
+              <button type="submit" class="button primary">Link shared sign-in</button>
+            </form>`}
+      </section>`
+      return shell(session, { title: 'Account', active: 'account', content })
+    })
     .get('/team', async ({ request }) => {
       const session = await requireSession(request)
       if (!session) return new Response(null, { status: 303, headers: { location: '/sign-in' } })
       if (!can(session, 'team.manage')) return forbidden()
+      const url = new URL(request.url)
       const members = await db<MemberRow[]>`
         SELECT m.id, m.staff_id, st.email, st.display_name AS staff_name, m.role, m.revoked_at, m.created_at
         FROM membership m JOIN staff st ON st.id = m.staff_id
         WHERE m.operator_id = ${session.operatorId} ORDER BY m.role, st.display_name
       `
+      const [settings] = await db<{ inquiry_recipient_staff_id: string | null }[]>`
+        SELECT inquiry_recipient_staff_id FROM operator WHERE id = ${session.operatorId}
+      `
+      const links = config.oidc
+        ? await db<{ staff_id: string; email: string }[]>`
+            SELECT l.staff_id, l.email FROM staff_oidc_link l
+            JOIN membership m ON m.staff_id = l.staff_id
+            WHERE m.operator_id = ${session.operatorId} AND l.iss = ${config.oidc.issuer}
+          `
+        : []
+      const linkByStaff = new Map(links.map(link => [link.staff_id, link.email]))
+      const activeMembers = members.filter(member => !member.revoked_at)
+      const recipient = settings?.inquiry_recipient_staff_id ?? null
+      const notice = url.searchParams.get('recipient') === 'saved' ? 'Inquiry recipient saved.' : ''
+      const recipientOption = (member: MemberRow) => {
+        const linked = linkByStaff.get(member.staff_id)
+        return `<label class="recipient-option" for="recipient-${escape(member.staff_id)}">
+          <input id="recipient-${escape(member.staff_id)}" type="radio" name="staffId"
+            value="${escape(member.staff_id)}"${recipient === member.staff_id ? ' checked' : ''}>
+          <span><strong>${escape(member.staff_name)}</strong> · ${escape(member.role.replace('_', ' '))}
+            ${linked ? badge('shared sign-in linked', 'good') : badge('shared sign-in not linked', 'warn')}
+            <span class="muted">${escape(member.email)}</span></span>
+        </label>`
+      }
       const content = `<section class="page-heading"><div><p class="eyebrow">Access</p><h1>Team</h1>
         <p class="muted">Owner, manager and front-desk capabilities are enforced by the server.</p></div></section>
+      ${notice ? `<div class="alert alert-success" role="status">${escape(notice)}</div>` : ''}
+      <section class="panel">
+        <h2>Inquiry recipient</h2>
+        <p>Haven sends questions about every published ${escape(session.operatorName)} listing to one active
+          staff member. Direct booking stays available when no recipient is reachable.</p>
+        ${!config.oidc ? `<div class="alert alert-info" role="status">Shared sign-in is not configured, so Haven
+          cannot route inquiries yet. Choose a recipient and ask staff to link their shared sign-in from Account.</div>` : ''}
+        <form method="post" action="/team/inquiries/recipient" class="stack">
+          <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
+          <fieldset class="recipient-list">
+            <legend>Send listing inquiries to</legend>
+            <label class="recipient-option" for="recipient-none">
+              <input id="recipient-none" type="radio" name="staffId" value=""${recipient === null ? ' checked' : ''}>
+              <span><strong>No one</strong> · keep direct booking only</span>
+            </label>
+            ${activeMembers.map(recipientOption).join('')}
+          </fieldset>
+          <p class="field-help">The recipient must keep an active membership. Revoking access stops new inquiries
+            immediately. Each staff member links their own shared sign-in from <a href="/account">Account</a>.</p>
+          <button type="submit" class="button primary">Save recipient</button>
+        </form>
+      </section>
       <section class="panel"><table class="data-table">
-        <thead><tr><th>Staff</th><th>Role</th><th>Status</th><th><span class="visually-hidden">Action</span></th></tr></thead>
+        <thead><tr><th>Staff</th><th>Role</th><th>Status</th><th>Shared sign-in</th><th><span class="visually-hidden">Action</span></th></tr></thead>
         <tbody>${members.map(member => `<tr>
           <td data-label="Staff"><strong>${escape(member.staff_name)}</strong><br><span class="muted">${escape(member.email)}</span></td>
           <td data-label="Role">${escape(member.role.replace('_', ' '))}</td>
           <td data-label="Status">${member.revoked_at ? badge('revoked', 'bad') : badge('active', 'good')}</td>
+          <td data-label="Shared sign-in">${linkByStaff.has(member.staff_id)
+            ? escape(linkByStaff.get(member.staff_id)!) : '<span class="muted">Not linked</span>'}</td>
           <td data-label="Action">${member.staff_id === session.staffId ? '<span class="muted">You</span>'
             : `<form method="post" action="/team/${escape(member.id)}/${member.revoked_at ? 'restore' : 'revoke'}">
                 <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
@@ -838,6 +919,32 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
         </tr>`).join('')}</tbody>
       </table></section>`
       return shell(session, { title: 'Team', active: 'team', content })
+    })
+    .post('/team/inquiries/recipient', async ({ request }) => {
+      const session = await requireSession(request)
+      if (!session) return new Response(null, { status: 303, headers: { location: '/sign-in' } })
+      if (!can(session, 'team.manage')) return forbidden()
+      const form = await readForm(request)
+      if (!(await verifyCsrf(session, form))) return forbidden('Request denied')
+      const staffId = (form.staffId ?? '').trim()
+      if (staffId) {
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(staffId))
+          return shell(session, { title: 'Recipient not saved', active: 'team',
+            content: errorPanel('Choose an active member of this operator.', '/team') })
+        const [member] = await db<{ staff_id: string }[]>`
+          SELECT staff_id FROM membership
+          WHERE operator_id = ${session.operatorId} AND staff_id = ${staffId}::uuid AND revoked_at IS NULL
+        `
+        if (!member) return shell(session, { title: 'Recipient not saved', active: 'team',
+          content: errorPanel('Choose an active member of this operator.', '/team') })
+      }
+      await db.begin(async tx => {
+        await tx`UPDATE operator SET inquiry_recipient_staff_id = ${staffId || null}
+          WHERE id = ${session.operatorId}`
+        await audit(tx, session, staffId ? 'inquiry.recipient_selected' : 'inquiry.recipient_cleared',
+          'operator', session.operatorId, { detail: { staffId: staffId || null } })
+      })
+      return new Response(null, { status: 303, headers: { location: '/team?recipient=saved' } })
     })
     .post('/team/:id/:action', async ({ params, request }) => {
       const session = await requireSession(request)

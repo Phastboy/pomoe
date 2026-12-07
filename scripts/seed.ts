@@ -174,6 +174,13 @@ await db.begin(async tx => {
       VALUES (${id}, ${operator}, ${staffId}, ${role}, ${revoked ? tx`now()` : null})
       ON CONFLICT (id) DO UPDATE SET role = EXCLUDED.role, revoked_at = EXCLUDED.revoked_at`
   }
+
+  // Every operator starts with its owner as the inquiry recipient. Messaging in
+  // Haven stays hidden until that staff member links a shared sign-in identity.
+  const recipients = [[operatorA, ownerA], [operatorB, ownerB], [operatorC, ownerC]] as const
+  for (const [operator, staffId] of recipients) {
+    await tx`UPDATE operator SET inquiry_recipient_staff_id = ${staffId} WHERE id = ${operator}`
+  }
 })
 
 console.log('Seeded local sandbox fixtures')

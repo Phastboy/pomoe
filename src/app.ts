@@ -7,6 +7,8 @@ import { bookingApi, simulatedProvider } from './features/booking'
 import { eventInventory } from './features/events/inventory'
 import { events } from './features/events'
 import { dashboard } from './features/dashboard'
+import { inquiryRouting } from './features/inquiries'
+import { oidcRoutes } from './features/oidc'
 
 /**
  * Composition root. The guest-facing surface is a versioned JSON API; the
@@ -18,6 +20,8 @@ export function createApp(db: SQL, config: Config, searchPlaces?: Parameters<typ
     .use(bookingApi(db, config))
     .use(simulatedProvider(db))
     .use(authRoutes(db, config))
+    .use(oidcRoutes(db, config))
+    .use(inquiryRouting(db, config))
     .use(dashboard(db, config, searchPlaces))
     .use(events(db))
     .use(eventInventory(db, config))
