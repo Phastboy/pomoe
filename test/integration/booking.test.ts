@@ -1076,3 +1076,80 @@ test.skipIf(!databaseUrl)('event cancellation stops sales and admission and refu
   const [after] = await db`SELECT simulated_payout_at FROM event_payment_attempt WHERE order_id = ${paid.order.id}::uuid`
   expect(after.simulated_payout_at).toEqual(before.simulated_payout_at)
 })
+
+test.skipIf(!databaseUrl)('the financial Overview combines sandbox records and scopes drill-down to the workspace', async () => {
+  const [owner, desk, other] = await Promise.all([
+    signIn('owner@lagos-terrace.test'), signIn('frontdesk@lagos-terrace.test'), signIn('owner@kensington-mews.test'),
+  ])
+  expect((await call('/')).headers.get('location')).toBe('/sign-in')
+  const deskHome = await call('/?status=verified', { headers: { cookie: desk.cookie } })
+  expect(deskHome.headers.get('location')).toBe('/today')
+  const today = await call('/today', { headers: { cookie: desk.cookie } })
+  expect(await today.text()).toContain('Today at a glance')
+
+  const [event] = await db<{ id: string }[]>`
+    INSERT INTO event_session (operator_id, title, description, location, time_zone,
+      starts_at, ends_at, capacity, price_minor, publication_state)
+    SELECT operator_id, 'Overview event', description, location, time_zone,
+      now() + interval '2 months', now() + interval '2 months 2 hours', 10, price_minor, 'published'
+    FROM event_session WHERE id = ${eventA}::uuid RETURNING id`
+  const path = '/api/v1/haven/sandbox/events/' + event!.id + '/orders'
+  const input = eventOrderInput()
+  const ticket = await body(await postJson(path, input))
+  expect((await payEventProvider(ticket.paymentUrl)).status).toBe(200)
+  expect((await eventOrderConfirm(ticket.order.id, input.proof)).response.status).toBe(200)
+  const pending = await body(await postJson(path, eventOrderInput()))
+  const old = await body(await postJson(path, eventOrderInput()))
+  const expired = await body(await postJson(path, eventOrderInput()))
+
+  const stayDay = new Date(Date.now() + 120 * 86_400_000).toISOString().slice(0, 10)
+  const endDay = new Date(Date.now() + 122 * 86_400_000).toISOString().slice(0, 10)
+  const { payload: quoted } = await quote({ kind: 'stay', resourceId: stayA, guestCount: 2, checkIn: stayDay, checkOut: endDay })
+  const stay = await hold(quoted.quote.id)
+  expect((await payProvider(stay.payload.paymentUrl)).status).toBe(200)
+  const paidStay = await status(stay.payload.reservation.id, stay.proof)
+  expect(paidStay.payload.reservation.paymentState).toBe('paid')
+
+  const [dates] = await db<{ current_day: Date; earlier_day: Date }[]>`
+    SELECT date_trunc('day', now() AT TIME ZONE 'Africa/Lagos') AT TIME ZONE 'Africa/Lagos' - interval '12 hours' AS current_day,
+           date_trunc('day', now() AT TIME ZONE 'Africa/Lagos') AT TIME ZONE 'Africa/Lagos' - interval '9 days' AS earlier_day`
+  const at = dates!.current_day
+  await db.begin(async tx => {
+    await tx`UPDATE reservation SET created_at = ${at} WHERE id = ${stay.payload.reservation.id}::uuid`
+    await tx`UPDATE payment_attempt SET verified_at = ${at} WHERE reservation_id = ${stay.payload.reservation.id}::uuid`
+    await tx`UPDATE operator_payout SET paid_at = ${at} WHERE reservation_id = ${stay.payload.reservation.id}::uuid`
+    await tx`UPDATE event_ticket_order SET created_at = ${at} WHERE id IN
+      (${ticket.order.id}::uuid, ${pending.order.id}::uuid, ${expired.order.id}::uuid)`
+    await tx`UPDATE event_ticket_order SET created_at = ${dates!.earlier_day} WHERE id = ${old.order.id}::uuid`
+    await tx`UPDATE event_ticket_order SET hold_expires_at = ${at} WHERE id = ${expired.order.id}::uuid`
+    await tx`UPDATE event_payment_attempt SET verified_at = ${at}, simulated_payout_at = ${at}
+      WHERE order_id = ${ticket.order.id}::uuid`
+    await tx`INSERT INTO event_refund (order_id, payment_id, amount_minor, state, updated_at)
+      SELECT order_id, id, amount_minor, 'processed', ${at} FROM event_payment_attempt WHERE order_id = ${ticket.order.id}::uuid`
+  })
+
+  const overview = (params: string, cookie = owner.cookie) => call('/?' + params, { headers: { cookie } })
+  const refunded = await overview('days=7&status=refunded')
+  const refundedBody = await refunded.text()
+  expect(refunded.status).toBe(200)
+  expect(refunded.headers.get('cache-control')).toBe('no-store')
+  expect(refundedBody).toContain('Refunded checkouts')
+  expect(refundedBody).toContain(ticket.order.reference)
+  expect(refundedBody).toContain('/events/' + event!.id)
+  expect(refundedBody).toContain('Settlement unverified')
+  expect(refundedBody).toContain('Test refunds processed</h2>\n      <strong>₦2,500.50')
+  expect(refundedBody).not.toContain(stay.payload.reservation.reference)
+
+  const verified = await (await overview('days=7&status=verified')).text()
+  expect(verified).toContain('/bookings/' + stay.payload.reservation.id)
+  expect(verified).not.toContain(ticket.order.reference)
+  const currentPending = await (await overview('days=7&status=pending')).text()
+  expect(currentPending).toContain(pending.order.reference)
+  expect(currentPending).not.toContain(old.order.reference)
+  expect(currentPending).not.toContain(expired.order.reference)
+  expect(await (await overview('days=14&status=pending')).text()).toContain(old.order.reference)
+  expect(await (await overview('days=7&status=closed')).text()).toContain(expired.order.reference)
+  const foreign = await (await overview('days=14&status=refunded&operatorId=0a000000-0000-4000-8000-000000000001', other.cookie)).text()
+  expect(foreign).not.toContain(ticket.order.reference)
+  expect(foreign).toContain('No checkouts in this view.')
+})

@@ -60,9 +60,9 @@ export async function currentSession(db: SQL, request: Request): Promise<Session
 }
 
 export const capabilities = {
-  owner: ['team.manage', 'listing.publish', 'listing.edit', 'availability.edit', 'booking.read',
+  owner: ['finance.read', 'team.manage', 'listing.publish', 'listing.edit', 'availability.edit', 'booking.read',
     'booking.arrival', 'booking.cancel', 'audit.read', 'event.edit', 'event.publish', 'event.admit', 'event.cancel'] as const,
-  manager: ['listing.edit', 'availability.edit', 'booking.read', 'booking.arrival', 'booking.cancel',
+  manager: ['finance.read', 'listing.edit', 'availability.edit', 'booking.read', 'booking.arrival', 'booking.cancel',
     'audit.read', 'event.edit', 'event.admit', 'event.cancel'] as const,
   front_desk: ['booking.read', 'booking.arrival', 'event.admit'] as const,
 }
@@ -78,7 +78,7 @@ export function forbidden(title = 'Access denied') {
     title,
     content: `<section class="panel narrow"><h1>${escape(title)}</h1>
       <p>Your current operator role does not permit this action.</p>
-      <p><a class="button secondary" href="/">Return to Today</a></p></section>`,
+      <p><a class="button secondary" href="/today">Return to Today</a></p></section>`,
     active: 'none', status: 403, noindex: true,
   }, 403)
 }

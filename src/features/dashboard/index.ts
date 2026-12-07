@@ -1,3 +1,5 @@
+import { overviewQuery, readOverview } from './earnings'
+import { overviewContent } from './overview-page'
 import type { SQL } from 'bun'
 import { Elysia } from 'elysia'
 import type { Config } from '../../config'
@@ -285,6 +287,22 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
 
   return new Elysia({ name: 'operator-dashboard' })
     .get('/', async ({ request }) => {
+      const session = await requireSession(request)
+      if (!session) return new Response(null, { status: 303, headers: { location: '/sign-in' } })
+      if (!can(session, 'finance.read')) return new Response(null, { status: 303, headers: { location: '/today' } })
+      const url = new URL(request.url)
+      const query = overviewQuery(url, new Date())
+      try {
+        const data = await readOverview(db, session.operatorId, query)
+        return shell(session, { title: 'Overview', active: 'overview', noindex: true,
+          content: overviewContent(data, query, session.operatorName) })
+      } catch (error) {
+        console.warn('Operator Overview unavailable', error instanceof Error ? error.name : 'Unknown error')
+        return shell(session, { title: 'Overview', active: 'overview', status: 503, noindex: true,
+          content: errorPanel('Payment activity is unavailable. Try again in a moment.', '/' + url.search) })
+      }
+    })
+    .get('/today', async ({ request }) => {
       const session = await requireSession(request)
       if (!session) return new Response(null, { status: 303, headers: { location: '/sign-in' } })
       const today = localDateInZone(new Date(), 'Africa/Lagos')
@@ -875,7 +893,7 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
       const path = new URL(request.url).pathname
       return page({ title: 'Not found', active: 'none', status: 404, noindex: true,
         content: `<section class="panel narrow"><h1>Page not found</h1><p>${escape(path)} is not available in this workspace.</p>
-          <p><a class="button secondary" href="/">Return to Today</a></p></section>` }, 404)
+          <p><a class="button secondary" href="/today">Return to Today</a></p></section>` }, 404)
     })
 }
 
