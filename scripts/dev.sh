@@ -26,12 +26,11 @@ export PORT=${VENUES_DEV_HTTP_PORT:-3200}
 export PUBLIC_URL="http://localhost:$PORT"
 export SERVICE_TOKEN=${SERVICE_TOKEN:-local-sandbox-service-token-0123456789abcdefghijkl}
 export HAVEN_SANDBOX_RETURN_URL=${HAVEN_SANDBOX_RETURN_URL:-http://localhost:3101/venues/checkout}
-export SEED_PASSWORD=${SEED_PASSWORD:-haven-demo-password}
 
 dbmate --url "$DATABASE_URL" --migrations-dir "$app/db/migrations" --no-dump-schema up
 bun --no-env-file scripts/seed.ts
 
 printf '\nVenues & Stays: %s/sign-in\n' "$PUBLIC_URL"
-printf 'Operator login: owner@lagos-terrace.test / %s\n' "$SEED_PASSWORD"
+printf 'Operator access requires the configured Your ID issuer and a linked staff account. See docs/operator-access.md.\n'
 printf 'Haven must use VENUES_SERVICE_TOKEN=%s\n\n' "$SERVICE_TOKEN"
 bun --no-env-file --watch src/index.ts

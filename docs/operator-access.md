@@ -21,7 +21,19 @@ migrations to the target Pomoe database.
 
 4. Ask the operator to sign in again at Pomoe using that Your ID account.
 
-The command creates an approved workspace and passwordless owner atomically.
-It refuses an existing staff email or issuer subject. Keep
-`POMOE_OIDC_MIGRATION_ENABLED` disabled for first-time owners. That flag is only
-for linking legacy Pomoe staff who already have a password.
+The command creates an approved workspace and its owner atomically. It refuses
+an existing staff email or issuer subject.
+
+## Existing staff
+
+Existing staff with a Your ID link sign in as usual. For an unlinked staff
+member, verify the Your ID identity using step 2, then use the existing Pomoe
+staff UUID to link the identity from the same trusted admin shell:
+
+```sh
+bun --no-env-file scripts/link-staff.ts   'pomoe-staff-uuid' 'your-id-subject' 'staff@example.com'
+```
+
+This attaches the identity to the existing staff account and its memberships.
+Your ID is the only operator sign-in. The deployment migration deletes legacy
+password hashes and sessions that were issued through Pomoe's local sign-in.

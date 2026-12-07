@@ -21,7 +21,7 @@ const env = {
 }
 const config = loadConfig(env)
 const app = createApp(db, config)
-const migrationApp = createApp(db, loadConfig({ ...env, POMOE_OIDC_MIGRATION_ENABLED: 'true' }))
+const retiredFlagApp = createApp(db, loadConfig({ ...env, POMOE_OIDC_MIGRATION_ENABLED: 'true' }))
 const call = (path: string, init: RequestInit = {}) => app.fetch(new Request(origin + path, init))
 
 afterAll(async () => { await db.close() })
@@ -64,19 +64,14 @@ test.skipIf(!databaseUrl)('shared sign-in requires the exact staff identity and 
   }
 })
 
-test.skipIf(!databaseUrl)('the temporary local session works only while migration is enabled', async () => {
-  const login = await migrationApp.fetch(new Request(origin + '/sign-in/local', {
-    method: 'POST',
-    body: new URLSearchParams({
-      email: 'owner@lagos-terrace.test',
-      password: process.env.SEED_PASSWORD || 'haven-demo-password',
-    }),
-  }))
-  expect(login.headers.get('location')).toBe('/account')
-  const cookie = login.headers.get('set-cookie')?.split(';')[0] ?? ''
-  expect(cookie).toMatch(/^vs_operator_session=/)
-  expect((await migrationApp.fetch(new Request(origin + '/account', { headers: { cookie } }))).status).toBe(200)
-  expect((await call('/account', { headers: { cookie } })).headers.get('location')).toBe('/sign-in')
+test.skipIf(!databaseUrl)('the retired migration flag cannot reopen password sign-in or linking', async () => {
+  for (const [method, path] of [
+    ['GET', '/sign-in/local'], ['POST', '/sign-in/local'], ['POST', '/sign-in'],
+    ['POST', '/account/oidc/link'], ['POST', '/account/oidc/unlink'],
+  ] as const) {
+    const response = await retiredFlagApp.fetch(new Request(origin + path, { method }))
+    expect(response.status).toBe(404)
+  }
 })
 
 test.skipIf(!databaseUrl)('approved first-time operators can use Your ID without a Pomoe password', async () => {
@@ -89,11 +84,11 @@ test.skipIf(!databaseUrl)('approved first-time operators can use Your ID without
 
   const operatorId = await provisionOperator(db, input)
   try {
-    const [staff] = await db<{ password_hash: string | null; role: string }[]>`
-      SELECT s.password_hash, m.role
+    const [staff] = await db<{ role: string }[]>`
+      SELECT m.role
       FROM staff s JOIN membership m ON m.staff_id = s.id
       WHERE s.email = ${input.email} AND m.operator_id = ${operatorId}`
-    expect(staff).toEqual({ password_hash: null, role: 'owner' })
+    expect(staff).toEqual({ role: 'owner' })
     await expect(provisionOperator(db, input)).rejects.toThrow('already uses this email')
     const anotherEmail = { ...input, email: 'different-new-operator@example.test' }
     await expect(provisionOperator(db, anotherEmail)).rejects.toThrow('already linked')

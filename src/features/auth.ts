@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type { SQL } from 'bun'
 import { Elysia } from 'elysia'
-import { escape, field, page } from '../html'
+import { escape, page } from '../html'
 import type { Config } from '../config'
 import type { OidcClaims } from './oidc/contracts'
 
@@ -47,8 +47,7 @@ export async function currentSession(db: SQL, request: Request, config: Config):
     JOIN operator o ON o.id = s.operator_id
     JOIN membership m ON m.operator_id = s.operator_id AND m.staff_id = s.staff_id
     WHERE s.token_hash = ${hashToken(token)} AND s.expires_at > now() AND m.revoked_at IS NULL AND o.approved
-      AND (s.oidc_iss = ${config.oidc?.issuer ?? null}
-        OR (s.oidc_iss IS NULL AND ${config.oidcMigrationEnabled}))
+      AND s.oidc_iss = ${config.oidc?.issuer ?? null}
   `
   if (!row) return null
   return {
@@ -100,36 +99,19 @@ export async function readForm(request: Request): Promise<Record<string, string>
   return fields
 }
 
-function signInContent(havenOffersUrl: string, message = '', values: Record<string, string> = {}) {
-  return `<section class="sign-in-card">
-      <p class="eyebrow">Operator workspace</p>
-      <h1>Link your existing Pomoe account</h1>
-      <p class="muted">Use your current staff credentials during setup, then link Your ID from Account.</p>
-      ${message ? `<div class="alert alert-error" role="alert">${escape(message)}</div>` : ''}
-      <form method="post" action="/sign-in/local" class="stack">
-        ${field({ name: 'email', label: 'Work email', type: 'email', value: values.email ?? '', required: true, autocomplete: 'username' })}
-        ${field({ name: 'password', label: 'Password', type: 'password', required: true, autocomplete: 'current-password' })}
-        <button type="submit" class="button primary">Sign in</button>
-      </form>
-      <p class="fine-print">Visitors looking for a venue or short stay should <a href="${escape(havenOffersUrl)}">open Haven</a>.</p>
-    </section>`
-}
-
-type StaffRow = { id: string; email: string; display_name: string; password_hash: string | null; operator_id: string; role: Role; approved: boolean }
-
 type StaffMembership = { id: string; operator_id: string; role: Role }
 
-async function issueSession(db: SQL, config: Config, staff: StaffMembership, identity?: OidcClaims) {
+async function issueSession(db: SQL, config: Config, staff: StaffMembership, identity: OidcClaims) {
   const token = randomToken()
   await db`
     INSERT INTO operator_session (token_hash, staff_id, operator_id, csrf_token, expires_at, oidc_iss, oidc_sub)
     VALUES (${hashToken(token)}, ${staff.id}, ${staff.operator_id}, ${randomToken()}, now() + interval '7 days',
-      ${identity?.iss ?? null}, ${identity?.sub ?? null})
+      ${identity.iss}, ${identity.sub})
   `
   await db`INSERT INTO audit_event (operator_id, actor_staff_id, actor_role, action, target_type, detail)
     VALUES (${staff.operator_id}, ${staff.id}, ${staff.role}, 'session.sign_in', 'staff',
-      ${db.json({ method: identity ? 'your-id' : 'password-migration' })}::jsonb)`
-  const response = new Response(null, { status: 303, headers: { location: identity ? '/' : '/account', 'cache-control': 'no-store' } })
+      ${db.json({ method: 'your-id' })}::jsonb)`
+  const response = new Response(null, { status: 303, headers: { location: '/', 'cache-control': 'no-store' } })
   const secure = config.publicUrl.startsWith('https:') ? '; Secure' : ''
   response.headers.set('set-cookie', `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800${secure}`)
   return response
@@ -152,44 +134,7 @@ export async function startStaffSession(db: SQL, config: Config, identity: OidcC
 }
 
 export function authRoutes(db: SQL, config: Config) {
-  const havenOffersUrl = new URL('/offers?category=venues', config.returnUrl).href
   return new Elysia({ name: 'operator-auth' })
-    .get('/sign-in/local', ({ request }) => {
-      if (!config.oidcMigrationEnabled) return new Response(null, { status: 404 })
-      const url = new URL(request.url)
-      return page({
-        title: 'Operator sign in',
-        active: 'none',
-        content: signInContent(havenOffersUrl, url.searchParams.get('error') === 'invalid' ? 'Check your email and password.' : ''),
-      })
-    })
-    .post('/sign-in/local', async ({ request }) => {
-      if (!config.oidcMigrationEnabled) return new Response(null, { status: 404 })
-      const form = await readForm(request)
-      const email = (form.email ?? '').trim().toLowerCase()
-      const password = form.password ?? ''
-      const [staff] = await db<StaffRow[]>`
-        SELECT st.id, st.email, st.display_name, st.password_hash, m.operator_id, m.role, o.approved
-        FROM staff st
-        JOIN membership m ON m.staff_id = st.id AND m.revoked_at IS NULL
-        JOIN operator o ON o.id = m.operator_id
-        WHERE st.email = ${email}
-        ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'manager' THEN 1 ELSE 2 END, m.created_at
-        LIMIT 1
-      `
-      if (!staff?.password_hash || !(await Bun.password.verify(password, staff.password_hash))) {
-        return new Response(null, { status: 303, headers: { location: '/sign-in/local?error=invalid' } })
-      }
-      if (!staff.approved) {
-        return page({
-          title: 'Operator unavailable',
-          active: 'none',
-          content: `<section class="sign-in-card"><h1>This operator is not approved for the pilot</h1>
-            <p>Ask the pilot owner to approve the operator before using the workspace.</p></section>`,
-        }, 403)
-      }
-      return db.begin(tx => issueSession(tx, config, staff))
-    })
     .get('/signed-out', () => page({
       title: 'Signed out', active: 'none', noindex: true,
       content: '<section class="sign-in-card"><h1>Signed out</h1><p><a class="button primary" href="/sign-in">Sign in with Your ID</a></p></section>',

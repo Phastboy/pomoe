@@ -2,11 +2,11 @@ import { afterAll, expect, test } from 'bun:test'
 import { SQL } from 'bun'
 import { createApp } from '../../src/app'
 import { loadConfig } from '../../src/config'
+import { startStaffSession } from '../../src/features/auth'
 import { postgresOidcStore } from '../../src/features/oidc/repository'
 
 const databaseUrl = process.env.VENUES_TEST_DATABASE_URL ?? process.env.DATABASE_URL
 const serviceToken = 'local-sandbox-service-token-0123456789abcdefghijkl'
-const password = process.env.SEED_PASSWORD || 'haven-demo-password'
 const origin = 'http://localhost:3200'
 const issuer = 'https://auth.sandbox.test'
 
@@ -24,7 +24,6 @@ const config = loadConfig({
   DATABASE_URL: databaseUrl,
   SERVICE_TOKEN: serviceToken,
   PUBLIC_URL: origin,
-  POMOE_OIDC_MIGRATION_ENABLED: 'true',
   HAVEN_SANDBOX_RETURN_URL: 'http://localhost:3101/venues/checkout',
   POMOE_OIDC_ISSUER: issuer,
   POMOE_OIDC_CLIENT_ID: 'pomoe-test',
@@ -50,13 +49,13 @@ async function route(kind: string, id: string, token = serviceToken) {
   return { response, payload: await body(response) }
 }
 
-async function signIn(email: string) {
-  const response = await call('/sign-in/local', {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ email, password }).toString(),
+async function signIn(subject: string) {
+  const response = await startStaffSession(db, config, {
+    iss: issuer, sub: subject, email: subject + '@example.test', emailVerified: true,
   })
-  return { response, cookie: response.headers.get('set-cookie')?.split(';')[0] ?? '' }
+  const cookie = response?.headers.get('set-cookie')?.split(';')[0]
+  if (!cookie) throw new Error('Expected an authenticated fixture')
+  return { cookie }
 }
 
 async function csrf(cookie: string, path: string) {
@@ -144,8 +143,9 @@ test.skipIf(!databaseUrl)('published future events resolve through the same oper
 })
 
 test.skipIf(!databaseUrl)('owners choose one active recipient and other roles cannot change it', async () => {
-  const owner = await signIn('owner@lagos-terrace.test')
-  const manager = await signIn('manager@lagos-terrace.test')
+  const owner = await signIn('owner-a')
+  await link(managerA, 'manager-a')
+  const manager = await signIn('manager-a')
   const token = await csrf(owner.cookie, '/team')
   const page = await call('/team', { headers: { cookie: owner.cookie } })
   const html = await page.text()
@@ -157,7 +157,6 @@ test.skipIf(!databaseUrl)('owners choose one active recipient and other roles ca
   }))
   expect(denied.status).toBe(403)
 
-  await link(managerA, 'manager-a')
   const saved = await call('/team/inquiries/recipient', form(owner.cookie, { _csrf: token, staffId: managerA }))
   expect(saved.status).toBe(303)
   expect(saved.headers.get('location')).toBe('/team?recipient=saved')
@@ -178,9 +177,8 @@ test.skipIf(!databaseUrl)('revoking the recipient membership stops new inquiries
   const subject = 'revoked-recipient'
   try {
     await db.begin(async tx => {
-      await tx`INSERT INTO staff (id, email, display_name, password_hash)
-        VALUES (${staffId}, ${subject + '@example.test'}, 'Routing Recipient',
-          ${await Bun.password.hash(password, { algorithm: 'argon2id' })})`
+      await tx`INSERT INTO staff (id, email, display_name)
+        VALUES (${staffId}, ${subject + '@example.test'}, 'Routing Recipient')`
       await tx`INSERT INTO operator (id, display_name, approved, inquiry_recipient_staff_id)
         VALUES (${operatorId}, 'Routing Revocation Test', true, ${staffId})`
       await tx`INSERT INTO membership (id, operator_id, staff_id, role)
@@ -212,15 +210,14 @@ test.skipIf(!databaseUrl)('a linked subject cannot be shared by two staff member
   const store = postgresOidcStore(db)
   const staffId = crypto.randomUUID()
   try {
-    await db`INSERT INTO staff (id, email, display_name, password_hash)
-      VALUES (${staffId}, ${'conflict-' + staffId + '@example.test'}, 'Conflict Staff',
-        ${await Bun.password.hash(password, { algorithm: 'argon2id' })})`
+    await db`INSERT INTO staff (id, email, display_name)
+      VALUES (${staffId}, ${'conflict-' + staffId + '@example.test'}, 'Conflict Staff')`
     await link(ownerA, 'owner-a')
     expect(await store.link({ iss: issuer, sub: 'owner-a', staffId, email: 'conflict@example.test' }))
       .toBe('conflict')
     expect(await store.link({ iss: issuer, sub: 'unique-' + staffId, staffId, email: 'unique@example.test' }))
       .toBe('ok')
-    await store.unlink(staffId, issuer)
+    await db`DELETE FROM staff_oidc_link WHERE staff_id = ${staffId} AND iss = ${issuer}`
     const [remaining] = await db<{ count: number }[]>`
       SELECT count(*)::int AS count FROM staff_oidc_link WHERE staff_id = ${staffId}`
     expect(remaining!.count).toBe(0)
@@ -251,12 +248,12 @@ test.skipIf(!databaseUrl)('concurrent identity linking returns conflict for eith
   }
 })
 
-test.skipIf(!databaseUrl)('the account page exposes shared sign-in linking to the signed-in staff member', async () => {
-  const owner = await signIn('owner@lagos-terrace.test')
+test.skipIf(!databaseUrl)('the account page displays the signed-in staff identity', async () => {
+  const owner = await signIn('owner-a')
   const page = await call('/account', { headers: { cookie: owner.cookie } })
   const html = await page.text()
   expect(page.status).toBe(200)
   expect(html).toContain('Shared sign-in')
   expect(html).toContain('owner-a@example.test')
-  expect(html).toContain('Remove shared sign-in')
+  expect(html).not.toContain('/account/oidc/')
 })

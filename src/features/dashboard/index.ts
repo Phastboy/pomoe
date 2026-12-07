@@ -816,27 +816,18 @@ export function dashboard(db: SQL, config: Config, searchPlaces = geoapifyLocati
     .get('/account', async ({ request }) => {
       const session = await requireSession(request)
       if (!session) return new Response(null, { status: 303, headers: { location: '/sign-in' } })
-      const url = new URL(request.url)
       const [link] = config.oidc
         ? await db<{ email: string }[]>`
             SELECT email FROM staff_oidc_link WHERE staff_id = ${session.staffId} AND iss = ${config.oidc.issuer}
           `
         : []
-      const notice = url.searchParams.get('linked') ? 'Shared sign-in linked.'
-        : url.searchParams.get('unlinked') ? 'Shared sign-in removed.' : ''
       const content = `<section class="page-heading"><div><p class="eyebrow">Access</p><h1>Your account</h1>
         <p class="muted">${escape(session.staffName)} · ${escape(session.operatorName)}</p></div></section>
-      ${notice ? `<div class="alert alert-success" role="status">${escape(notice)}</div>` : ''}
       <section class="panel narrow">
         <h2>Shared sign-in</h2>
         <p>Use the same Your ID account for Pomoe and Haven.</p>
         ${!config.oidc ? `<div class="alert alert-info" role="status">Shared sign-in is unavailable.</div>` : ''}
         ${link ? `<dl class="detail-list"><div><dt>Linked identity</dt><dd>${escape(link.email)}</dd></div></dl>` : ''}
-        ${config.oidcMigrationEnabled && config.oidc
-          ? `<form method="post" action="/account/oidc/${link ? 'unlink' : 'link'}" class="stack compact">
-              <input type="hidden" name="_csrf" value="${escape(session.csrf)}">
-              <button type="submit" class="button ${link ? 'danger' : 'primary'}">${link ? 'Remove shared sign-in' : 'Link shared sign-in'}</button>
-            </form>` : ''}
       </section>`
       return shell(session, { title: 'Account', active: 'account', content })
     })

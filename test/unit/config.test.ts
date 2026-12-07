@@ -20,7 +20,6 @@ test('loads safe development defaults and trims configured origins', () => {
   expect(config.returnUrl).toBe('http://localhost:3101/venues/checkout')
   expect(config.holdMinutes).toBe(15)
   expect(config.quoteMinutes).toBe(10)
-  expect(config.seedPassword).toBe('haven-demo-password')
   expect(loadConfig(source({ PUBLIC_URL: 'https://operator.example.test' })).publicUrl)
     .toBe('https://operator.example.test/')
 })
@@ -63,7 +62,7 @@ test('requires HTTPS in production and falls back unknown environments to develo
   expect(loadConfig(source({ NODE_ENV: 'staging' })).nodeEnv).toBe('development')
 })
 
-test('loads optional shared-issuer linking only when all settings are present', () => {
+test('loads optional Your ID configuration only when all settings are present', () => {
   expect(loadConfig(source()).oidc).toBeUndefined()
   const oidc = {
     POMOE_OIDC_ISSUER: 'https://auth.example.test',

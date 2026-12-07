@@ -28,16 +28,7 @@ function configuredClient(config: OidcConfig): Promise<Configuration> {
   return pending
 }
 
-export function safeReturnTo(raw: string | undefined): string {
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) return '/account'
-  return raw
-}
-
-/** Starts sign-in or binds an explicit link to the signed-in staff account. */
-export async function startAuthorization(
-  config: OidcConfig,
-  staffId: string | null,
-): Promise<{ pending: OidcPending; url: string }> {
+export async function startAuthorization(config: OidcConfig): Promise<{ pending: OidcPending; url: string }> {
   const client = await configuredClient(config)
   const verifier = randomPKCECodeVerifier()
   const codeChallenge = await calculatePKCECodeChallenge(verifier)
@@ -53,7 +44,7 @@ export async function startAuthorization(
   }).href
   return {
     pending: {
-      state, verifier, nonce, staffId, returnTo: staffId ? '/account' : '/',
+      state, verifier, nonce,
       expiresAt: new Date(Date.now() + 10 * 60 * 1000),
     },
     url,
