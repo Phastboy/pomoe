@@ -357,7 +357,8 @@ export function eventInventory(db: SQL, config: Config) {
     .post('/sandbox/event-pay/:id', async ({ params, request }) => {
       const form = await request.formData()
       const token = String(form.get('token') ?? '')
-      const action = String(form.get('action') ?? '')
+      const actions = form.getAll('action')
+      const action = actions[0]
       if (!uuidPattern.test(params.id))
         return page({ title: 'Payment unavailable', active: 'none', noindex: true,
           content: '<section class="panel narrow"><h1>Payment unavailable</h1><p>Return to Haven and open the original booking.</p></section>' }, 404)
@@ -375,6 +376,9 @@ export function eventInventory(db: SQL, config: Config) {
         if (!attempt || attempt.provider_token_hash !== hashToken(token))
           return page({ title: 'Payment unavailable', active: 'none', noindex: true,
             content: '<section class="panel narrow"><h1>Payment unavailable</h1><p>Return to Haven and open the original booking.</p></section>' }, 404)
+        if (actions.length !== 1 || (action !== 'pay' && action !== 'fail'))
+          return page({ title: 'Invalid payment action', active: 'none', noindex: true,
+            content: '<section class="panel narrow"><h1>Invalid payment action</h1><p>Return to Haven and reopen your booking to try again.</p></section>' }, 400)
         if (attempt.state === 'pending') {
           // Read the deadline after waiting for the event and attempt locks.
           const current = await loadPayment(tx, attempt.id, config)
