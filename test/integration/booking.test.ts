@@ -224,6 +224,9 @@ test.skipIf(!databaseUrl)('venue and stay previews use the server price without 
   const invalid = await quote({ ...venue, split: { method: 'amount', weights: [1, 2] } })
   expect(invalid.response.status).toBe(422)
   expect(invalid.payload.error.code).toBe('INVALID_SPLIT')
+  const ambiguous = await quote({ ...venue, split: { method: 'units', people: 3, weights: [1, 2] } })
+  expect(ambiguous.response.status).toBe(422)
+  expect(ambiguous.payload.error.code).toBe('INVALID_SPLIT')
   const stay = await quote({
     resourceId: stayA, kind: 'stay', guestCount: 2, checkIn: '2027-08-10', checkOut: '2027-08-13',
     split: { method: 'units', weights: [1, 2] },

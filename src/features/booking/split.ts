@@ -9,6 +9,9 @@ export function previewSplit(amountMinor: number, input: unknown) {
   if (!input || typeof input !== 'object' || Array.isArray(input))
     invalid('Send a split method and payer count or weights.')
   const { method, people, weights } = input as Record<string, unknown>
+  const field = method === 'even' ? 'people' : 'weights'
+  if (Object.keys(input).some(key => key !== 'method' && key !== field))
+    invalid('Send only method and people for even splits, or method and weights for other splits.')
   let values: number[]
   if (method === 'even') {
     if (typeof people !== 'number' || !Number.isInteger(people) || people < 2 || people > 20)

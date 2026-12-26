@@ -1,6 +1,6 @@
 # Preview a shared venue or stay bill
 
-On the authenticated sandbox POST `/api/v1/haven/sandbox/quotes`, add one optional `split` object to the normal booking fields. Omit it for the original response. Payers can differ from the guest count. Use 2–20 payers in a stable order.
+On the authenticated sandbox POST `/api/v1/haven/sandbox/quotes`, add one optional `split` object to the normal booking fields. Omit it for the original response. Payers can differ from the guest count. Use 2–20 payers in a stable order. Send only the two fields shown for the selected method. Extra fields, including a stale payer count when switching to weights, return HTTP 422.
 
 | Input example | Meaning |
 | --- | --- |

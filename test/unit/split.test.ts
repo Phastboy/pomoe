@@ -22,3 +22,11 @@ test('reject invalid totals, empty shares and malformed requests', () => {
     { method: 'units', weights: [1.1, 2] }, { method: 'units', weights: ['1', 2] }])
     expect(() => previewSplit(100, input)).toThrow()
 })
+
+test('reject ambiguous payer counts and unexpected participant details', () => {
+  for (const input of [
+    { method: 'units', people: 3, weights: [1, 2] },
+    { method: 'even', people: 2, weights: [1, 2] },
+    { method: 'amount', weights: [50, 50], names: ['A', 'B'] },
+  ]) expect(() => previewSplit(100, input)).toThrow('Send only')
+})
