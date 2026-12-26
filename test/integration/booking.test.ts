@@ -947,6 +947,23 @@ test.skipIf(!databaseUrl)('a paid event order after hold expiry reconciles witho
   // The reconciled payment must not keep the expired spot from the next buyer.
   const next = await postJson(path, { ...eventOrderInput(), amountMinor: 100_000 })
   expect(next.status).toBe(201)
+
+  // A buyer can still have the provider page open when the spot is reallocated.
+  const stale = await body(next)
+  const link = eventPaymentParts(stale.paymentUrl)
+  expect((await call(link.path)).status).toBe(200)
+  await db`UPDATE event_ticket_order SET hold_expires_at = now() - interval '1 minute'
+    WHERE id = ${stale.order.id}::uuid`
+  expect((await postJson(path, { ...eventOrderInput(), amountMinor: 100_000 })).status).toBe(201)
+  for (const response of [await call(link.path), await payEventProvider(stale.paymentUrl), await payEventProvider(stale.paymentUrl, 'fail')]) {
+    expect(response.status).toBe(409)
+    const html = await response.text()
+    expect(html).toContain('Ticket hold unavailable')
+    expect(html).not.toContain('Pay test amount')
+  }
+  const [attempt] = await db`SELECT state FROM event_payment_attempt WHERE id = ${link.id}::uuid`
+  expect(attempt.state).toBe('pending')
+  expect(await db`SELECT id FROM event_provider_event WHERE attempt_id = ${link.id}::uuid`).toHaveLength(0)
 })
 
 test.skipIf(!databaseUrl)('an operator account buys a ticket without losing operator access', async () => {

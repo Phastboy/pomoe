@@ -43,7 +43,7 @@ type Ticket = {
   issued_at: Date
 }
 
-type PaymentRow = Attempt & { event_title: string; order_reference: string; event_return_url: string; publication_state: string }
+type PaymentRow = Attempt & { active_hold: boolean; event_title: string; order_reference: string; event_return_url: string; publication_state: string }
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const proofPattern = /^[A-Za-z0-9_-]{43,128}$/
@@ -174,6 +174,13 @@ function returnToHaven(returnUrl: string, orderId: string) {
 
 function eventPaymentPage(row: PaymentRow, token: string, message = '', status = 200) {
   if (row.publication_state === 'cancelled') return cancelledPaymentPage(row.event_return_url, row.order_id)
+  if (row.state === 'pending' && !row.active_hold)
+    return page({
+      title: 'Ticket hold unavailable', active: 'none', noindex: true,
+      content: `<section class="panel narrow"><h1>Ticket hold unavailable</h1>
+        <p>This hold is no longer active. Return to Haven to check your booking.</p>
+        ${returnToHaven(row.event_return_url, row.order_id)}</section>`,
+    }, 409)
   return page({
     title: 'Simulated event payment',
     active: 'none',
@@ -206,7 +213,8 @@ function cancelledPaymentPage(returnUrl: string, orderId: string) {
 
 async function loadPayment(db: SQL, id: string, config: Config): Promise<PaymentRow | undefined> {
   const [row] = await db<PaymentRow[]>`
-    SELECT a.*, e.title AS event_title, e.publication_state, o.reference AS order_reference,
+    SELECT a.*, (o.state = 'held' AND o.hold_expires_at > clock_timestamp()) AS active_hold,
+      e.title AS event_title, e.publication_state, o.reference AS order_reference,
       ${config.eventReturnUrl} AS event_return_url
     FROM event_payment_attempt a
     JOIN event_ticket_order o ON o.id = a.order_id
@@ -368,6 +376,10 @@ export function eventInventory(db: SQL, config: Config) {
           return page({ title: 'Payment unavailable', active: 'none', noindex: true,
             content: '<section class="panel narrow"><h1>Payment unavailable</h1><p>Return to Haven and open the original booking.</p></section>' }, 404)
         if (attempt.state === 'pending') {
+          // Read the deadline after waiting for the event and attempt locks.
+          const current = await loadPayment(tx, attempt.id, config)
+          if (!current) throw new Error('Locked event payment unavailable')
+          if (!current.active_hold) return eventPaymentPage(current, token)
           const eventKey = action === 'fail' ? 'provider-declined' : 'provider-approved'
           await tx`INSERT INTO event_provider_event (attempt_id, event_key, event_type, payload)
             VALUES (${attempt.id}::uuid, ${eventKey}, ${action}, ${tx.json({ environment: 'test' })}::jsonb)
