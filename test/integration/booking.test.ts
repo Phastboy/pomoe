@@ -485,6 +485,33 @@ test.skipIf(!databaseUrl)('concurrent holds serialize per resource and only one 
   expect(occupancy!.count).toBe(1)
 })
 
+test.skipIf(!databaseUrl)('stale venue and stay links cannot record provider events', async () => {
+  for (const input of [
+    { resourceId: venueA, kind: 'venue', guestCount: 2, date: '2027-09-13', start: '10:00', end: '11:00' },
+    { resourceId: stayA, kind: 'stay', guestCount: 2, checkIn: '2027-09-13', checkOut: '2027-09-15' },
+  ]) {
+    const priced = await quote(input)
+    const held = await hold(priced.payload.quote.id)
+    const { paymentUrl, reservation } = held.payload
+    const link = paymentParts(paymentUrl)
+    expect((await call(link.path)).status).toBe(200)
+    if (input.kind === 'venue') {
+      await db`UPDATE reservation SET hold_expires_at = now() - interval '1 minute' WHERE id = ${reservation.id}::uuid`
+    } else {
+      await db`UPDATE occupancy SET expires_at = now() - interval '1 minute' WHERE reservation_id = ${reservation.id}::uuid`
+    }
+    for (const response of [await call(link.path), await payProvider(paymentUrl), await payProvider(paymentUrl, 'fail')]) {
+      expect(response.status).toBe(409)
+      const html = await response.text()
+      expect(html).toContain('Return to Haven')
+      expect(html).not.toContain('Pay test amount')
+    }
+    const [attempt] = await db`SELECT state FROM payment_attempt WHERE id = ${link.id}::uuid`
+    expect(attempt.state).toBe('pending')
+    expect(await db`SELECT 1 FROM provider_event WHERE attempt_id = ${link.id}::uuid`).toHaveLength(0)
+  }
+})
+
 test.skipIf(!databaseUrl)('a verified payment after hold expiry reconciles without displacing inventory', async () => {
   const priced = await quote({
     resourceId: venueA, kind: 'venue', guestCount: 2, date: '2027-09-10', start: '10:00', end: '11:00',
