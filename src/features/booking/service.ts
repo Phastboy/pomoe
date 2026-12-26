@@ -1,3 +1,4 @@
+import { previewSplit } from './split'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { SQL } from 'bun'
 import type { Config } from '../../config'
@@ -184,6 +185,7 @@ async function hasOverlap(db: SQL, resource: ResourceRow, startsAt?: Date, endsA
 }
 
 export type QuoteInput = {
+  split?: unknown
   resourceId: string
   kind: ResourceKind
   guestCount: number
@@ -246,6 +248,7 @@ export async function createQuote(db: SQL, config: Config, input: QuoteInput): P
     throw new ApiError(409, 'UNAVAILABLE', 'That time is no longer available.')
 
   const amountMinor = resource.price_minor * units
+  const splitPreview = input.split === undefined ? undefined : previewSplit(amountMinor, input.split)
   const breakdown = {
     unit: resource.basis,
     units,
@@ -265,7 +268,7 @@ export async function createQuote(db: SQL, config: Config, input: QuoteInput): P
     ) RETURNING *
   `
   if (!row) throw new ApiError(500, 'QUOTE_FAILED', 'The quote could not be created.')
-  return quotePayload(row)
+  return splitPreview ? { ...quotePayload(row), splitPreview } : quotePayload(row)
 }
 
 function reservationPayload(row: ReservationRow, attempt: AttemptRow | null, refund: RefundRow | null, config: Config) {

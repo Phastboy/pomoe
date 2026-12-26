@@ -85,6 +85,7 @@ export function bookingApi(db: SQL, config: Config) {
       if (kind !== 'venue' && kind !== 'stay')
         throw new ApiError(422, 'INVALID_REQUEST', 'kind must be venue or stay.')
       const quote = await createQuote(db, config, {
+        split: body.split,
         resourceId: stringField(body, 'resourceId'),
         kind: kind as ResourceKind,
         guestCount: integerField(body, 'guestCount'),
