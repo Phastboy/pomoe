@@ -194,7 +194,8 @@ export function simulatedProvider(db: SQL) {
     .post('/sandbox/pay/:id', async ({ params, request }) => {
       const form = await request.formData()
       const token = String(form.get('token') ?? '')
-      const action = String(form.get('action') ?? '')
+      const actions = form.getAll('action')
+      const action = actions[0]
       return db.begin(async tx => {
         // Match refreshReservation's reservation-before-attempt lock order.
         await tx`SELECT r.id FROM reservation r JOIN payment_attempt a ON a.reservation_id = r.id
@@ -205,6 +206,9 @@ export function simulatedProvider(db: SQL) {
         if (!attempt || attempt.provider_token_hash !== hashToken(token))
           return page({ title: 'Payment unavailable', active: 'none', noindex: true,
             content: '<section class="panel narrow"><h1>Payment unavailable</h1><p>Return to Haven and open the original booking.</p></section>' }, 404)
+        if (actions.length !== 1 || (action !== 'pay' && action !== 'fail'))
+          return page({ title: 'Invalid payment action', active: 'none', noindex: true,
+            content: '<section class="panel narrow"><h1>Invalid payment action</h1><p>Return to Haven and reopen your booking to try again.</p></section>' }, 400)
         if (attempt.state === 'pending') {
           if (!await hasActiveHold(tx, attempt.reservation_id)) return inactiveHoldPage(attempt)
           const eventKey = action === 'fail' ? 'provider-declined' : 'provider-approved'

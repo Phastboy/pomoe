@@ -270,7 +270,22 @@ test.skipIf(!databaseUrl)('a venue quote is held, paid idempotently and confirme
   expect(paymentHtml).toContain('Simulated payment')
   expect(paymentHtml).toContain('₦75,000.00')
 
+  const checkout = new URL(held.payload.paymentUrl)
+  const attemptId = checkout.pathname.split('/').pop()!
+  for (const actions of [[], ['unknown'], ['pay', 'fail']]) {
+    const fields = new URLSearchParams({ token: checkout.searchParams.get('token')! })
+    for (const action of actions) fields.append('action', action)
+    const rejected = await call(checkout.pathname, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: fields.toString(),
+    })
+    expect(rejected.status).toBe(400)
+  }
+  expect(await db`SELECT 1 FROM provider_event WHERE attempt_id = ${attemptId}::uuid`).toHaveLength(0)
+
   const paid = await payProvider(held.payload.paymentUrl)
+  expect(await db`SELECT event_key, event_type FROM provider_event WHERE attempt_id = ${attemptId}::uuid`)
+    .toEqual([{ event_key: 'provider-approved', event_type: 'pay' }])
   expect(paid.status).toBe(200)
   expect(await paid.text()).toContain('Payment paid')
 
