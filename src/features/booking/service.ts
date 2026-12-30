@@ -612,3 +612,35 @@ export async function refreshRefund(db: SQL, config: Config, id: string, proof: 
     return reservationPayload(fresh, attempt ?? null, refund, config)
   })
 }
+
+export async function prepareShareInvite(db: SQL, id: string, proof: string, position: number, token: string) {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token) || !Number.isInteger(position) || position < 1 || position > 20)
+    throw new ApiError(422, 'INVALID_SHARE_INVITE', 'Send a payer position and a dedicated invitation token.')
+  if (token === proof) throw new ApiError(422, 'INVALID_SHARE_INVITE', 'Use a separate invitation token.')
+  return db.begin(async tx => {
+    const row = await authorize(tx, id, proof, true)
+    if (row.inventory_state !== 'held' || row.hold_expires_at.getTime() <= Date.now())
+      throw new ApiError(409, 'SHARE_INVITE_CLOSED', 'The booking hold is no longer open.')
+    const amountMinor = row.split_preview?.sharesMinor[position - 1]
+    if (amountMinor === undefined) throw new ApiError(404, 'SHARE_NOT_FOUND', 'No share at that position.')
+    const digest = hashToken(token)
+    await tx`INSERT INTO reservation_share_invite(reservation_id, position, token_hash)
+      VALUES (${row.id}, ${position}, ${digest}) ON CONFLICT DO NOTHING`
+    const [invite] = await tx<{ token_hash: string }[]>`
+      SELECT token_hash FROM reservation_share_invite WHERE reservation_id=${row.id} AND position=${position}`
+    if (invite?.token_hash !== digest) throw new ApiError(409, 'SHARE_INVITE_EXISTS', 'This token or share is already assigned.')
+    return { position, amountMinor, currency: row.currency, expiresAt: row.hold_expires_at.toISOString() }
+  })
+}
+
+export async function readShareInvite(db: SQL, token: string) {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token))
+    throw new ApiError(404, 'SHARE_NOT_FOUND', 'Share unavailable.')
+  const [row] = await db<{ position: number; amount: number; currency: string; expires: Date }[]>`
+    SELECT i.position, (q.split_preview->'sharesMinor'->>(i.position - 1))::double precision AS amount,
+      r.currency, r.hold_expires_at AS expires
+    FROM reservation_share_invite i JOIN reservation r ON r.id=i.reservation_id JOIN quote q ON q.id=r.quote_id
+    WHERE i.token_hash=${hashToken(token)} AND r.inventory_state='held' AND r.hold_expires_at > statement_timestamp()`
+  if (!row) throw new ApiError(404, 'SHARE_NOT_FOUND', 'Share unavailable.')
+  return { position: row.position, amountMinor: row.amount, currency: row.currency, expiresAt: row.expires.toISOString() }
+}

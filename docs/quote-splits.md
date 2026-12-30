@@ -14,3 +14,7 @@ For the first example on a 1001 kobo quote, the response includes `quote.splitPr
 Use the quote currency and expiry. Recalculate on a new quote. Send no payer identities. This estimate creates no invitation, payment or inventory hold. Checkout still requires the full quoted amount from one payer.
 
 The preview is saved with its quote and can be recovered with the existing authenticated reservation status after the quote is held. The preview contains only share amounts in payer order. The booking still uses its full quoted amount for checkout.
+
+While a reservation is held, Haven may prepare a read-only invitation with `POST /api/v1/haven/sandbox/reservations/:id/share-invites`. Supply the existing reservation proof header and JSON with `position` (1-based) and `token` (43-character base64url generated from 32 random bytes). Reuse the same token on retry. Keep it separate from the reservation proof. Pomoe stores only its hash. One token is assigned per position until the hold closes.
+
+Haven may resolve a token via `POST /api/v1/haven/sandbox/share-invites/lookup`. Both requests require the trusted service credential. Lookup returns only the assigned amount, currency, position and expiry. It stops when the hold closes and does not pay or extend the booking.
