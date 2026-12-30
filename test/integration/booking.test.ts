@@ -252,8 +252,17 @@ test.skipIf(!databaseUrl)('venue and stay previews use the server price without 
   expect(await body(await lookup(token))).toEqual({ invite: { position: 2, currency: 'NGN',
     amountMinor: 17_000_000, expiresAt: reserved.payload.reservation.holdExpiresAt } })
   expect((await lookup(proof())).status).toBe(404)
-  await db`UPDATE reservation SET hold_expires_at=now() - interval '1 second' WHERE id=${id}`
+  const revoke = (headers = authorize) => postJson(path + '/revoke', { position: 2 }, headers)
+  expect((await revoke(service({ 'x-reservation-proof': proof() }))).status).toBe(403)
+  expect((await lookup(token)).status).toBe(200)
+  expect(await body(await revoke())).toEqual({ revoked: true })
+  expect(await body(await revoke())).toEqual({ revoked: true })
   expect((await lookup(token)).status).toBe(404)
+  expect((await postJson(path, input, authorize)).status).toBe(409)
+  const another = proof()
+  expect((await postJson(path, { position: 1, token: another }, authorize)).status).toBe(201)
+  await db`UPDATE reservation SET hold_expires_at=now() - interval '1 second' WHERE id=${id}`
+  expect((await lookup(another)).status).toBe(404)
 })
 
 test.skipIf(!databaseUrl)('a venue quote is held, paid idempotently and confirmed with arrival details', async () => {

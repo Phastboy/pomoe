@@ -626,8 +626,9 @@ export async function prepareShareInvite(db: SQL, id: string, proof: string, pos
     const digest = hashToken(token)
     await tx`INSERT INTO reservation_share_invite(reservation_id, position, token_hash)
       VALUES (${row.id}, ${position}, ${digest}) ON CONFLICT DO NOTHING`
-    const [invite] = await tx<{ token_hash: string }[]>`
-      SELECT token_hash FROM reservation_share_invite WHERE reservation_id=${row.id} AND position=${position}`
+    const [invite] = await tx<{ token_hash: string; revoked_at: Date | null }[]>`
+      SELECT token_hash, revoked_at FROM reservation_share_invite WHERE reservation_id=${row.id} AND position=${position}`
+    if (invite?.revoked_at) throw new ApiError(409, 'SHARE_INVITE_REVOKED', 'This invitation was revoked.')
     if (invite?.token_hash !== digest) throw new ApiError(409, 'SHARE_INVITE_EXISTS', 'This token or share is already assigned.')
     return { position, amountMinor, currency: row.currency, expiresAt: row.hold_expires_at.toISOString() }
   })
@@ -640,7 +641,19 @@ export async function readShareInvite(db: SQL, token: string) {
     SELECT i.position, (q.split_preview->'sharesMinor'->>(i.position - 1))::double precision AS amount,
       r.currency, r.hold_expires_at AS expires
     FROM reservation_share_invite i JOIN reservation r ON r.id=i.reservation_id JOIN quote q ON q.id=r.quote_id
-    WHERE i.token_hash=${hashToken(token)} AND r.inventory_state='held' AND r.hold_expires_at > statement_timestamp()`
+    WHERE i.token_hash=${hashToken(token)} AND i.revoked_at IS NULL AND r.inventory_state='held' AND r.hold_expires_at > statement_timestamp()`
   if (!row) throw new ApiError(404, 'SHARE_NOT_FOUND', 'Share unavailable.')
   return { position: row.position, amountMinor: row.amount, currency: row.currency, expiresAt: row.expires.toISOString() }
+}
+
+
+export async function revokeShareInvite(db: SQL, id: string, proof: string, position: number) {
+  if (!Number.isInteger(position) || position < 1 || position > 20)
+    throw new ApiError(422, 'INVALID_SHARE_INVITE', 'Choose a payer position from 1 to 20.')
+  await db.begin(async tx => {
+    const row = await authorize(tx, id, proof, true)
+    const [invite] = await tx`UPDATE reservation_share_invite SET revoked_at=coalesce(revoked_at, statement_timestamp())
+      WHERE reservation_id=${row.id} AND position=${position} RETURNING 1`
+    if (!invite) throw new ApiError(404, 'SHARE_NOT_FOUND', 'No invitation at that position.')
+  })
 }
