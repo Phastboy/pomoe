@@ -228,10 +228,16 @@ test.skipIf(!databaseUrl)('venue and stay previews use the server price without 
   expect(ambiguous.response.status).toBe(422)
   expect(ambiguous.payload.error.code).toBe('INVALID_SPLIT')
   const stay = await quote({
-    resourceId: stayA, kind: 'stay', guestCount: 2, checkIn: '2027-08-10', checkOut: '2027-08-13',
+    resourceId: stayA, kind: 'stay', guestCount: 2, checkIn: '2027-09-10', checkOut: '2027-09-13',
     split: { method: 'units', weights: [1, 2] },
   })
   expect(stay.payload.quote.splitPreview.sharesMinor).toEqual([8_500_000, 17_000_000])
+  const reserved = await hold(stay.payload.quote.id)
+  expect(reserved.response.status).toBe(201)
+  expect(reserved.payload.reservation.splitPreview).toEqual(stay.payload.quote.splitPreview)
+  expect(reserved.payload.reservation.amountMinor).toBe(25_500_000)
+  const recovered = await status(reserved.payload.reservation.id, reserved.proof)
+  expect(recovered.payload.reservation.splitPreview).toEqual(stay.payload.quote.splitPreview)
 })
 
 test.skipIf(!databaseUrl)('a venue quote is held, paid idempotently and confirmed with arrival details', async () => {
