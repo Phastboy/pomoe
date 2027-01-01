@@ -539,7 +539,14 @@ export async function refreshReservation(db: SQL, config: Config, id: string, pr
     const fresh = await loadReservation(tx, id)
     const [freshAttempt] = await tx<AttemptRow[]>`SELECT * FROM payment_attempt WHERE reservation_id = ${id}`
     const [refund] = await tx<RefundRow[]>`SELECT * FROM refund_request WHERE reservation_id = ${id}`
-    return reservationPayload(fresh, freshAttempt ?? null, refund ?? null, config)
+    const payload = reservationPayload(fresh, freshAttempt ?? null, refund ?? null, config)
+    if (!fresh.split_preview || fresh.inventory_state !== 'held') return payload
+    const shareInvitations = await tx<{ position: number; generation: number; revoked: boolean }[]>`
+      SELECT DISTINCT ON (position) position, generation, revoked_at IS NOT NULL AS revoked
+      FROM reservation_share_invite WHERE reservation_id = ${id}
+      ORDER BY position, generation DESC
+    `
+    return { ...payload, shareInvitations }
   })
 }
 

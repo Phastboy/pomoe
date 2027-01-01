@@ -274,11 +274,20 @@ test.skipIf(!databaseUrl)('venue and stay previews use the server price without 
     currency: 'NGN', amountMinor: 17_000_000, expiresAt: reserved.payload.reservation.holdExpiresAt } })
   expect((await revoke()).status).toBe(200)
   expect((await lookup(winner.token)).status).toBe(200)
+  const organizerStatus = await status(id, reserved.proof)
+  expect(organizerStatus.payload.shareInvitations).toEqual([
+    { position: 1, generation: 1, revoked: false },
+    { position: 2, generation: 2, revoked: false },
+  ])
+  expect(JSON.stringify(organizerStatus.payload)).not.toContain(winner.token)
+  expect((await status(id, proof())).response.status).toBe(403)
   expect((await lookup(loser.token)).status).toBe(404)
   expect((await lookup(token)).status).toBe(404)
   expect((await lookup(another)).status).toBe(200)
   expect((await postJson(path + '/revoke', { position: 2, generation: 2 }, authorize)).status).toBe(200)
   expect((await replace(winner)).status).toBe(409)
+  expect((await status(id, reserved.proof)).payload.shareInvitations[1])
+    .toEqual({ position: 2, generation: 2, revoked: true })
   expect((await replace({ ...replacement, replacesGeneration: 2, token })).status).toBe(409)
   await db`UPDATE reservation SET hold_expires_at=now() - interval '1 second' WHERE id=${id}`
   expect((await replace({ ...replacement, replacesGeneration: 2 })).status).toBe(409)
