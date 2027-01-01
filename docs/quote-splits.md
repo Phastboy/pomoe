@@ -18,3 +18,11 @@ The preview is saved with its quote and can be recovered with the existing authe
 While a reservation is held, Haven may prepare a read-only invitation with `POST /api/v1/haven/sandbox/reservations/:id/share-invites`. Supply the existing reservation proof header and JSON with `position` (1-based) and `token` (43-character base64url generated from 32 random bytes). Reuse the same token on retry. Keep it separate from the reservation proof. Pomoe stores only its hash. One token is assigned per position until the hold closes.
 
 Haven may resolve a token via `POST /api/v1/haven/sandbox/share-invites/lookup`. Both requests require the trusted service credential. Lookup returns only the assigned amount, currency, position and expiry. It stops when the hold closes and does not pay or extend the booking.
+
+An organizer can replace one revoked invitation by posting a fresh token and
+`replacesGeneration` to the existing share-invites endpoint. The original
+invitation is generation 1. A successful replacement returns its generation
+in the organizer response. Retry with the same token and predecessor
+generation to recover a lost response while the replacement remains active.
+Revoke a replacement by sending its `generation` with the payer position.
+A revoke request that omits the generation applies to the original code.
