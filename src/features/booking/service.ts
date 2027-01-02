@@ -22,6 +22,7 @@ type QuoteRow = {
   starts_at: Date | null; ends_at: Date | null; check_in: string | null; check_out: string | null
   time_zone: string; rate_id: string; rate_version: number; amount_minor: number
   currency: 'NGN'; breakdown: Quote['breakdown']; expires_at: Date
+  split_preview: Quote['splitPreview'] | null
 }
 
 type ReservationRow = {
@@ -30,6 +31,7 @@ type ReservationRow = {
   guest_count: number; starts_at: Date | null; ends_at: Date | null; check_in: string | null
   check_out: string | null; time_zone: string; rate_id: string; rate_version: number
   amount_minor: number; currency: 'NGN'; policy_snapshot: PolicySnapshot
+  split_preview: Quote['splitPreview'] | null
   inventory_state: string; payment_state: string; fulfilment_state: string; refund_state: string
   hold_expires_at: Date; confirmed_at: Date | null; cancelled_at: Date | null
   cancellation_reason: string | null; arrived_at: Date | null; created_at: Date
@@ -160,6 +162,7 @@ function quotePayload(row: QuoteRow): Quote {
     amountMinor: row.amount_minor,
     currency: row.currency,
     breakdown: row.breakdown,
+    ...(row.split_preview ? { splitPreview: row.split_preview } : {}),
     policy: PILOT_POLICY,
     expiresAt: row.expires_at.toISOString(),
   }
@@ -259,16 +262,17 @@ export async function createQuote(db: SQL, config: Config, input: QuoteInput): P
   const [row] = await db<QuoteRow[]>`
     INSERT INTO quote (
       resource_id, kind, guest_count, starts_at, ends_at, check_in, check_out, time_zone,
-      rate_id, rate_version, amount_minor, currency, breakdown, expires_at
+      rate_id, rate_version, amount_minor, currency, breakdown, expires_at, split_preview
     ) VALUES (
       ${resource.id}, ${resource.kind}, ${input.guestCount}, ${startsAt ?? null}, ${endsAt ?? null},
       ${checkIn ?? null}, ${checkOut ?? null}, ${resource.time_zone},
       (SELECT id FROM resource_rate WHERE resource_id = ${resource.id} ORDER BY version DESC LIMIT 1),
-      ${resource.rate_version}, ${amountMinor}, ${resource.currency}, ${db.json(breakdown)}::jsonb, ${expiresAt}
+      ${resource.rate_version}, ${amountMinor}, ${resource.currency}, ${db.json(breakdown)}::jsonb, ${expiresAt},
+      ${splitPreview ? JSON.stringify(splitPreview) : null}::text::jsonb
     ) RETURNING *
   `
   if (!row) throw new ApiError(500, 'QUOTE_FAILED', 'The quote could not be created.')
-  return splitPreview ? { ...quotePayload(row), splitPreview } : quotePayload(row)
+  return quotePayload(row)
 }
 
 function reservationPayload(row: ReservationRow, attempt: AttemptRow | null, refund: RefundRow | null, config: Config) {
@@ -296,6 +300,7 @@ function reservationPayload(row: ReservationRow, attempt: AttemptRow | null, ref
       currency: row.currency,
       rateVersion: row.rate_version,
       policy: row.policy_snapshot,
+      ...(row.split_preview ? { splitPreview: row.split_preview } : {}),
       inventoryState: row.inventory_state,
       paymentState: row.payment_state,
       fulfilmentState: row.fulfilment_state,
@@ -342,8 +347,9 @@ function reservationPayload(row: ReservationRow, attempt: AttemptRow | null, ref
 const reservationSelect = `
   SELECT res.*, r.title AS resource_title, r.kind AS resource_kind, r.photo_urls, r.capacity,
          o.display_name AS operator_name, p.city, p.public_location,
-         p.arrival_address, p.arrival_instructions
+         p.arrival_address, p.arrival_instructions, q.split_preview
   FROM reservation res
+  JOIN quote q ON q.id = res.quote_id
   JOIN resource r ON r.id = res.resource_id
   JOIN operator o ON o.id = res.operator_id
   JOIN property p ON p.id = r.property_id
