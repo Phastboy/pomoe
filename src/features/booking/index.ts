@@ -7,7 +7,7 @@ import { escape, money, page } from '../../html'
 import { hashToken } from '../auth'
 import {
   createQuote, createReservation, getPublicResource, listPublicResources,
-  refreshRefund, requestRefund, reservationStatus,
+  refreshRefund, requestRefund, reservationStatus, prepareShareInvite, readShareInvite, revokeShareInvite,
 } from './service'
 import type { ResourceKind } from './contracts'
 
@@ -113,6 +113,25 @@ export function bookingApi(db: SQL, config: Config) {
       requireService(request, config)
       return Response.json(await reservationStatus(db, config, params.id, proofHeader(request)),
         { headers: { 'cache-control': 'no-store' } })
+    })
+    .post('/api/v1/haven/sandbox/reservations/:id/share-invites', async ({ params, request }) => {
+      requireService(request, config)
+      const body = await readJson(request)
+      const invite = await prepareShareInvite(db, params.id, proofHeader(request),
+        integerField(body, 'position'), stringField(body, 'token', { max: 43 }))
+      return Response.json({ invite }, { status: 201, headers: { 'cache-control': 'no-store' } })
+    })
+    .post('/api/v1/haven/sandbox/reservations/:id/share-invites/revoke', async ({ params, request }) => {
+      requireService(request, config)
+      const body = await readJson(request)
+      await revokeShareInvite(db, params.id, proofHeader(request), integerField(body, 'position'))
+      return Response.json({ revoked: true }, { headers: { 'cache-control': 'no-store' } })
+    })
+    .post('/api/v1/haven/sandbox/share-invites/lookup', async ({ request }) => {
+      requireService(request, config)
+      const body = await readJson(request)
+      const invite = await readShareInvite(db, stringField(body, 'token', { max: 43 }))
+      return Response.json({ invite }, { headers: { 'cache-control': 'no-store' } })
     })
     .post('/api/v1/haven/sandbox/reservations/:id/refund-requests', async ({ params, request }) => {
       requireService(request, config)
