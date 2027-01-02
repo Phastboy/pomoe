@@ -217,10 +217,28 @@ test.skipIf(!databaseUrl)('health, service authentication and catalog isolation 
   expect((await call('/api/v1/catalog/events/not-a-uuid')).status).toBe(404)
 })
 
+test.skipIf(!databaseUrl)('venue and stay previews use the server price without changing checkout', async () => {
+  const venue = { resourceId: venueA, kind: 'venue', guestCount: 8, date: '2027-07-05', start: '18:00', end: '21:00' }
+  const priced = await quote({ ...venue, amountMinor: 1, split: { method: 'even', people: 2 } })
+  expect(priced.payload.quote.splitPreview.sharesMinor).toEqual([3_750_000, 3_750_000])
+  const invalid = await quote({ ...venue, split: { method: 'amount', weights: [1, 2] } })
+  expect(invalid.response.status).toBe(422)
+  expect(invalid.payload.error.code).toBe('INVALID_SPLIT')
+  const ambiguous = await quote({ ...venue, split: { method: 'units', people: 3, weights: [1, 2] } })
+  expect(ambiguous.response.status).toBe(422)
+  expect(ambiguous.payload.error.code).toBe('INVALID_SPLIT')
+  const stay = await quote({
+    resourceId: stayA, kind: 'stay', guestCount: 2, checkIn: '2027-08-10', checkOut: '2027-08-13',
+    split: { method: 'units', weights: [1, 2] },
+  })
+  expect(stay.payload.quote.splitPreview.sharesMinor).toEqual([8_500_000, 17_000_000])
+})
+
 test.skipIf(!databaseUrl)('a venue quote is held, paid idempotently and confirmed with arrival details', async () => {
   const priced = await quote({
     resourceId: venueA, kind: 'venue', guestCount: 8, date: '2027-07-05', start: '18:00', end: '21:00',
   })
+  expect(priced.payload.quote).not.toHaveProperty('splitPreview')
   expect(priced.response.status).toBe(200)
   expect(priced.payload.quote).toMatchObject({
     resourceId: venueA,

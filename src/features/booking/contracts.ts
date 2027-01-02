@@ -29,6 +29,7 @@ export type PublicResource = {
 }
 
 export type Quote = {
+  splitPreview?: { method: 'even' | 'amount' | 'units' | 'percent'; sharesMinor: number[] }
   id: string
   resourceId: string
   kind: ResourceKind
