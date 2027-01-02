@@ -180,6 +180,26 @@ function paymentPage(attempt: AttemptRow, token: string, message = '', status = 
   }, status)
 }
 
+async function hasActiveHold(db: SQL, reservationId: string) {
+  const [hold] = await db`
+    SELECT 1 FROM reservation r
+    JOIN occupancy o ON o.reservation_id = r.id AND o.resource_id = r.resource_id
+    WHERE r.id = ${reservationId}::uuid AND r.inventory_state = 'held' AND o.kind = 'hold'
+      AND r.hold_expires_at > clock_timestamp() AND o.expires_at > clock_timestamp()
+  `
+  return Boolean(hold)
+}
+
+function inactiveHoldPage(attempt: AttemptRow) {
+  return page({
+    title: 'Booking hold unavailable', active: 'none', noindex: true,
+    content: `<section class="panel narrow"><h1>Booking hold unavailable</h1>
+      <p>This hold is no longer active. Check availability again before paying.</p>
+      <a class="button secondary" href="${escape(attempt.return_url)}?booking=${encodeURIComponent(attempt.reservation_id)}">Return to Haven</a>
+    </section>`,
+  }, 409)
+}
+
 export function simulatedProvider(db: SQL) {
   return new Elysia({ name: 'simulated-provider' })
     .get('/sandbox/pay/:id', async ({ params, request }) => {
@@ -189,20 +209,30 @@ export function simulatedProvider(db: SQL) {
       if (!attempt || attempt.provider_token_hash !== hashToken(token))
         return page({ title: 'Payment unavailable', active: 'none', noindex: true, status: 404,
           content: '<section class="panel narrow"><h1>Payment unavailable</h1><p>Return to Haven and open the original booking.</p></section>' }, 404)
+      if (attempt.state === 'pending' && !await hasActiveHold(db, attempt.reservation_id))
+        return inactiveHoldPage(attempt)
       return paymentPage(attempt, token)
     })
     .post('/sandbox/pay/:id', async ({ params, request }) => {
       const form = await request.formData()
       const token = String(form.get('token') ?? '')
-      const action = String(form.get('action') ?? '')
+      const actions = form.getAll('action')
+      const action = actions[0]
       return db.begin(async tx => {
+        // Match refreshReservation's reservation-before-attempt lock order.
+        await tx`SELECT r.id FROM reservation r JOIN payment_attempt a ON a.reservation_id = r.id
+          WHERE a.id = ${params.id}::uuid AND a.provider_token_hash = ${hashToken(token)} FOR UPDATE OF r`
         const [attempt] = await tx<AttemptRow[]>`
           SELECT * FROM payment_attempt WHERE id = ${params.id}::uuid FOR UPDATE
         `
         if (!attempt || attempt.provider_token_hash !== hashToken(token))
           return page({ title: 'Payment unavailable', active: 'none', noindex: true,
             content: '<section class="panel narrow"><h1>Payment unavailable</h1><p>Return to Haven and open the original booking.</p></section>' }, 404)
+        if (actions.length !== 1 || (action !== 'pay' && action !== 'fail'))
+          return page({ title: 'Invalid payment action', active: 'none', noindex: true,
+            content: '<section class="panel narrow"><h1>Invalid payment action</h1><p>Return to Haven and reopen your booking to try again.</p></section>' }, 400)
         if (attempt.state === 'pending') {
+          if (!await hasActiveHold(tx, attempt.reservation_id)) return inactiveHoldPage(attempt)
           const eventKey = action === 'fail' ? 'provider-declined' : 'provider-approved'
           await tx`INSERT INTO provider_event (attempt_id, event_key, event_type, payload)
             VALUES (${attempt.id}, ${eventKey}, ${action}, ${tx.json({ environment: 'test' })}::jsonb)
