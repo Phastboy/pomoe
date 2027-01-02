@@ -261,7 +261,36 @@ test.skipIf(!databaseUrl)('venue and stay previews use the server price without 
   expect((await postJson(path, input, authorize)).status).toBe(409)
   const another = proof()
   expect((await postJson(path, { position: 1, token: another }, authorize)).status).toBe(201)
+  const replacement = { position: 2, token: proof(), replacesGeneration: 1 }
+  const replace = (input = replacement, headers = authorize) => postJson(path, input, headers)
+  expect((await replace(replacement, service({ 'x-reservation-proof': proof() }))).status).toBe(403)
+  expect((await replace({ ...replacement, position: 1 })).status).toBe(409)
+  const competing = { ...replacement, token: proof() }
+  const results = await Promise.all([replace(), replace(competing)])
+  expect(results.map(result => result.status).sort()).toEqual([201, 409])
+  const winner = results[0]!.status === 201 ? replacement : competing
+  const loser = winner === replacement ? competing : replacement
+  expect(await body(await replace(winner))).toEqual({ invite: { position: 2, generation: 2,
+    currency: 'NGN', amountMinor: 17_000_000, expiresAt: reserved.payload.reservation.holdExpiresAt } })
+  expect((await revoke()).status).toBe(200)
+  expect((await lookup(winner.token)).status).toBe(200)
+  const organizerStatus = await status(id, reserved.proof)
+  expect(organizerStatus.payload.shareInvitations).toEqual([
+    { position: 1, generation: 1, revoked: false },
+    { position: 2, generation: 2, revoked: false },
+  ])
+  expect(JSON.stringify(organizerStatus.payload)).not.toContain(winner.token)
+  expect((await status(id, proof())).response.status).toBe(403)
+  expect((await lookup(loser.token)).status).toBe(404)
+  expect((await lookup(token)).status).toBe(404)
+  expect((await lookup(another)).status).toBe(200)
+  expect((await postJson(path + '/revoke', { position: 2, generation: 2 }, authorize)).status).toBe(200)
+  expect((await replace(winner)).status).toBe(409)
+  expect((await status(id, reserved.proof)).payload.shareInvitations[1])
+    .toEqual({ position: 2, generation: 2, revoked: true })
+  expect((await replace({ ...replacement, replacesGeneration: 2, token })).status).toBe(409)
   await db`UPDATE reservation SET hold_expires_at=now() - interval '1 second' WHERE id=${id}`
+  expect((await replace({ ...replacement, replacesGeneration: 2 })).status).toBe(409)
   expect((await lookup(another)).status).toBe(404)
 })
 

@@ -118,13 +118,15 @@ export function bookingApi(db: SQL, config: Config) {
       requireService(request, config)
       const body = await readJson(request)
       const invite = await prepareShareInvite(db, params.id, proofHeader(request),
-        integerField(body, 'position'), stringField(body, 'token', { max: 43 }))
+        integerField(body, 'position'), stringField(body, 'token', { max: 43 }),
+        body.replacesGeneration === undefined ? undefined : integerField(body, 'replacesGeneration'))
       return Response.json({ invite }, { status: 201, headers: { 'cache-control': 'no-store' } })
     })
     .post('/api/v1/haven/sandbox/reservations/:id/share-invites/revoke', async ({ params, request }) => {
       requireService(request, config)
       const body = await readJson(request)
-      await revokeShareInvite(db, params.id, proofHeader(request), integerField(body, 'position'))
+      await revokeShareInvite(db, params.id, proofHeader(request), integerField(body, 'position'),
+        body.generation === undefined ? undefined : integerField(body, 'generation'))
       return Response.json({ revoked: true }, { headers: { 'cache-control': 'no-store' } })
     })
     .post('/api/v1/haven/sandbox/share-invites/lookup', async ({ request }) => {

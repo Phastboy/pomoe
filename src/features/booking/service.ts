@@ -539,7 +539,14 @@ export async function refreshReservation(db: SQL, config: Config, id: string, pr
     const fresh = await loadReservation(tx, id)
     const [freshAttempt] = await tx<AttemptRow[]>`SELECT * FROM payment_attempt WHERE reservation_id = ${id}`
     const [refund] = await tx<RefundRow[]>`SELECT * FROM refund_request WHERE reservation_id = ${id}`
-    return reservationPayload(fresh, freshAttempt ?? null, refund ?? null, config)
+    const payload = reservationPayload(fresh, freshAttempt ?? null, refund ?? null, config)
+    if (!fresh.split_preview || fresh.inventory_state !== 'held') return payload
+    const shareInvitations = await tx<{ position: number; generation: number; revoked: boolean }[]>`
+      SELECT DISTINCT ON (position) position, generation, revoked_at IS NOT NULL AS revoked
+      FROM reservation_share_invite WHERE reservation_id = ${id}
+      ORDER BY position, generation DESC
+    `
+    return { ...payload, shareInvitations }
   })
 }
 
@@ -613,9 +620,12 @@ export async function refreshRefund(db: SQL, config: Config, id: string, proof: 
   })
 }
 
-export async function prepareShareInvite(db: SQL, id: string, proof: string, position: number, token: string) {
+export async function prepareShareInvite(db: SQL, id: string, proof: string, position: number, token: string, replacesGeneration?: number) {
   if (!/^[A-Za-z0-9_-]{43}$/.test(token) || !Number.isInteger(position) || position < 1 || position > 20)
     throw new ApiError(422, 'INVALID_SHARE_INVITE', 'Send a payer position and a dedicated invitation token.')
+  if (replacesGeneration !== undefined && (!Number.isInteger(replacesGeneration) ||
+    replacesGeneration < 1 || replacesGeneration >= 2_147_483_647))
+    throw new ApiError(422, 'INVALID_SHARE_INVITE', 'Choose a valid invitation generation.')
   if (token === proof) throw new ApiError(422, 'INVALID_SHARE_INVITE', 'Use a separate invitation token.')
   return db.begin(async tx => {
     const row = await authorize(tx, id, proof, true)
@@ -624,13 +634,26 @@ export async function prepareShareInvite(db: SQL, id: string, proof: string, pos
     const amountMinor = row.split_preview?.sharesMinor[position - 1]
     if (amountMinor === undefined) throw new ApiError(404, 'SHARE_NOT_FOUND', 'No share at that position.')
     const digest = hashToken(token)
-    await tx`INSERT INTO reservation_share_invite(reservation_id, position, token_hash)
-      VALUES (${row.id}, ${position}, ${digest}) ON CONFLICT DO NOTHING`
+    const generation = (replacesGeneration ?? 0) + 1
+    const [latest] = await tx<{ generation: number; revoked_at: Date | null }[]>`
+      SELECT generation, revoked_at FROM reservation_share_invite
+      WHERE reservation_id=${row.id} AND position=${position}
+      ORDER BY generation DESC LIMIT 1`
+    if (replacesGeneration !== undefined &&
+      (!latest || (latest.generation !== generation &&
+        (latest.generation !== replacesGeneration || !latest.revoked_at))))
+      throw new ApiError(409, 'SHARE_INVITE_GENERATION_CONFLICT', 'The specified invitation cannot be replaced.')
+    if (latest?.generation !== generation) {
+      await tx`INSERT INTO reservation_share_invite(reservation_id, position, generation, token_hash)
+        VALUES (${row.id}, ${position}, ${generation}, ${digest}) ON CONFLICT DO NOTHING`
+    }
     const [invite] = await tx<{ token_hash: string; revoked_at: Date | null }[]>`
-      SELECT token_hash, revoked_at FROM reservation_share_invite WHERE reservation_id=${row.id} AND position=${position}`
+      SELECT token_hash, revoked_at FROM reservation_share_invite
+      WHERE reservation_id=${row.id} AND position=${position} AND generation=${generation}`
     if (invite?.revoked_at) throw new ApiError(409, 'SHARE_INVITE_REVOKED', 'This invitation was revoked.')
     if (invite?.token_hash !== digest) throw new ApiError(409, 'SHARE_INVITE_EXISTS', 'This token or share is already assigned.')
-    return { position, amountMinor, currency: row.currency, expiresAt: row.hold_expires_at.toISOString() }
+    return { position, amountMinor, currency: row.currency, expiresAt: row.hold_expires_at.toISOString(),
+      ...(replacesGeneration !== undefined ? { generation } : {}) }
   })
 }
 
@@ -647,13 +670,15 @@ export async function readShareInvite(db: SQL, token: string) {
 }
 
 
-export async function revokeShareInvite(db: SQL, id: string, proof: string, position: number) {
+export async function revokeShareInvite(db: SQL, id: string, proof: string, position: number, generation = 1) {
   if (!Number.isInteger(position) || position < 1 || position > 20)
     throw new ApiError(422, 'INVALID_SHARE_INVITE', 'Choose a payer position from 1 to 20.')
+  if (!Number.isInteger(generation) || generation < 1 || generation > 2_147_483_647)
+    throw new ApiError(422, 'INVALID_SHARE_INVITE', 'Choose a valid invitation generation.')
   await db.begin(async tx => {
     const row = await authorize(tx, id, proof, true)
     const [invite] = await tx`UPDATE reservation_share_invite SET revoked_at=coalesce(revoked_at, statement_timestamp())
-      WHERE reservation_id=${row.id} AND position=${position} RETURNING 1`
+      WHERE reservation_id=${row.id} AND position=${position} AND generation=${generation} RETURNING 1`
     if (!invite) throw new ApiError(404, 'SHARE_NOT_FOUND', 'No invitation at that position.')
   })
 }
